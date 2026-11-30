@@ -213,11 +213,22 @@ def test_non_ascii_raw_path() -> None:
 
 
 def test_absolute_url() -> None:
+    # The scheme of an absolute-form target is peer-controlled, so the
+    # connection type (plain here) decides, not the target's scheme.
     req = make_mocked_request("GET", "https://example.com/path/to?a=1")
-    assert req.url == URL("https://example.com/path/to?a=1")
-    assert req.scheme == "https"
+    assert req.url == URL("http://example.com/path/to?a=1")
+    assert req.scheme == "http"
     assert req.host == "example.com"
     assert req.rel_url == URL.build(path="/path/to", query={"a": "1"})
+
+
+def test_absolute_url_ssl_connection() -> None:
+    req = make_mocked_request(
+        "GET", "http://example.com/path", sslcontext=ssl.create_default_context()
+    )
+    assert req.scheme == "https"
+    assert req.url == URL("https://example.com/path")
+    assert req.secure
 
 
 def test_absolute_form_raw_path() -> None:
@@ -253,6 +264,7 @@ def test_connect_authority_form_raw_path() -> None:
     )
     assert req._message.url.absolute
     assert req.raw_path == "example.com:443"
+    assert req.url.scheme == ""
 
 
 def test_clone_absolute_scheme() -> None:
