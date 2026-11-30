@@ -36,9 +36,13 @@ install = [
   "uv pip install -e .",
 ]
 
-# The same test filter as aiohttp's CI test job. aiohttp's pytest.ini already
-# records coverage per test (--cov-context=test), which step 1 needs.
-pytest_args = ["-m", "not dev_mode and not autobahn"]
+# The same test filter as aiohttp's CI test job, and coverage recorded per test
+# (which tests run which lines), which steps 1, 3, 6 and 7 need. Today's aiohttp
+# turns per-test coverage on in its own pytest.ini, but the older versions this
+# copy replays do not (their setup.cfg has no coverage options): without these
+# two options, every replay of 30 Nov 2026 recorded no map, and every planted bug
+# read "no test runs this line".
+pytest_args = ["-m", "not dev_mode and not autobahn", "--cov=aiohttp", "--cov-context=test"]
 
 [box.env]
 # Pure-Python mode: aiohttp's C speed-ups are not compiled. One configuration
