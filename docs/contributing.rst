@@ -102,12 +102,11 @@ Install pre-commit hooks:
 
 .. warning::
 
-  If you plan to use temporary ``print()``, ``pdb`` or ``ipdb`` within the test suite, execute it with ``-s``
-  and without the parallel ``pytest-xdist`` workers that are enabled by default:
+  If you plan to use temporary ``print()``, ``pdb`` or ``ipdb`` within the test suite, execute it with ``-s``:
 
   .. code-block:: shell
 
-     $ pytest tests -s --numprocesses=0
+     $ pytest tests -s
 
   in order to run the tests without output capturing.
 

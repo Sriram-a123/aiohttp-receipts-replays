@@ -86,22 +86,9 @@ TOKENRE: Final[Pattern[str]] = re.compile(f"[0-9A-Za-z{_TCHAR_SPECIALS}]+")
 _FIELD_VALUE_FORBIDDEN_CTL_RE: Final[Pattern[str]] = re.compile(
     r"[\x00-\x08\x0a-\x1f\x7f]"
 )
-_TARGET_FORBIDDEN_CTL_RE: Final[Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 VERSRE: Final[Pattern[str]] = re.compile(r"HTTP/(\d)\.(\d)", re.ASCII)
 DIGITS: Final[Pattern[str]] = re.compile(r"\d+", re.ASCII)
 HEXDIGITS: Final[Pattern[bytes]] = re.compile(rb"[0-9a-fA-F]+")
-
-
-def _has_authority(target: str) -> bool:
-    """Tell if an absolute-form request target has "//" and a non-empty authority.
-
-    RFC 9110 section 4.2 requires a host for http and https. yarl's default
-    WHATWG mode reads a host from "http:host/p" or "http:///host/p", so the
-    target is checked before it is parsed.
-    """
-    rest = target.partition(":")[2]
-    return rest[:2] == "//" and rest[2:3] not in ("", "/", "?", "#")
-
 
 # RFC 9110 singleton headers — duplicates are rejected in strict mode.
 # In lax mode (response parser default), the check is skipped entirely
@@ -435,12 +422,8 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
 
                         assert self.protocol is not None
                         # calculate payload
-                        # https://www.rfc-editor.org/info/rfc9112/#name-message-body-length
-                        # https://www.rfc-editor.org/info/rfc9110/#section-9.3.1-6
-                        # EMPTY_BODY_METHODS should only apply to responses.
-                        # self.method is None on request parser.
                         empty_body = code in EMPTY_BODY_STATUS_CODES or bool(
-                            self.method and self.method in EMPTY_BODY_METHODS
+                            method and method in EMPTY_BODY_METHODS
                         )
                         if not empty_body and (
                             (length is not None and length > 0) or msg.chunked
@@ -637,10 +620,8 @@ class HttpParser(abc.ABC, Generic[_MsgT]):
 
         # encoding
         enc = headers.get(hdrs.CONTENT_ENCODING, "")
-        if enc.isascii():  # Must be checked before .lower()
-            enc = enc.lower()
-            if enc in {"gzip", "deflate", "br", "zstd"}:
-                encoding = enc
+        if enc.isascii() and enc.lower() in {"gzip", "deflate", "br", "zstd"}:
+            encoding = enc
 
         # chunking
         te = headers.get(hdrs.TRANSFER_ENCODING)
@@ -684,12 +665,6 @@ class HttpRequestParser(HttpParser[RawRequestMessage]):
             raise BadHttpMethod(method)
         method = method.upper()
 
-        # https://www.rfc-editor.org/rfc/rfc9112#section-3.2-4
-        if _TARGET_FORBIDDEN_CTL_RE.search(path):
-            raise InvalidURLError(
-                path.encode(errors="surrogateescape").decode("latin1")
-            )
-
         # version
         match = VERSRE.fullmatch(version)
         if match is None:
@@ -699,18 +674,7 @@ class HttpRequestParser(HttpParser[RawRequestMessage]):
         if method == "CONNECT":
             # authority-form,
             # https://datatracker.ietf.org/doc/html/rfc7230#section-5.3.3
-            try:
-                url = URL.build(authority=path, encoded=True)
-                host = url.raw_host
-            except ValueError:
-                # Duplicated so mypy understands that url must be defined below.
-                raise InvalidURLError(
-                    path.encode(errors="surrogateescape").decode("latin1")
-                )
-            if host is None:
-                raise InvalidURLError(
-                    path.encode(errors="surrogateescape").decode("latin1")
-                )
+            url = URL.build(authority=path, encoded=True)
         elif path.startswith("/"):
             # origin-form,
             # https://datatracker.ietf.org/doc/html/rfc7230#section-5.3.1
@@ -733,20 +697,10 @@ class HttpRequestParser(HttpParser[RawRequestMessage]):
         else:
             # absolute-form for proxy maybe,
             # https://datatracker.ietf.org/doc/html/rfc7230#section-5.3.2
-            if not _has_authority(path):
-                raise InvalidURLError(
-                    path.encode(errors="surrogateescape").decode("latin1")
-                )
-            try:
-                url = URL(path, encoded=True)
-                host = url.raw_host
-            except ValueError:
-                # Duplicated so mypy understands that url must be defined below.
-                raise InvalidURLError(
-                    path.encode(errors="surrogateescape").decode("latin1")
-                )
-            # https://www.rfc-editor.org/rfc/rfc9110#section-4.2.1-4
-            if host is None:
+            url = URL(path, encoded=True)
+            if not url.absolute:
+                # authority-form is only allowed with CONNECT
+                # https://www.rfc-editor.org/info/rfc9112/#section-3.2.3-1
                 raise InvalidURLError(
                     path.encode(errors="surrogateescape").decode("latin1")
                 )

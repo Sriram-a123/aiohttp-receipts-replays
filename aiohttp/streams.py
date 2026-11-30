@@ -396,25 +396,14 @@ class StreamReader:
         while not_enough:
             while self._buffer and not_enough:
                 offset = self._buffer_offset
-                n = -1
-                if chunk and seplen > 1:
-                    # The separator may straddle data already read and this chunk.
-                    # tail and head are each shorter than the separator, so a match
-                    # in tail + head must span both; n counts its bytes in head.
-                    tail = chunk[1 - seplen :]
-                    head = self._buffer[0][offset : offset + seplen - 1]
-                    ichar = (tail + head).find(separator)
-                    if ichar != -1:
-                        n = ichar + seplen - len(tail)
-                if n == -1:
-                    ichar = self._buffer[0].find(separator, offset)
-                    if ichar != -1:
-                        n = ichar - offset + seplen
+                ichar = self._buffer[0].find(separator, offset) + 1
                 # Read from current offset to found separator or to the end.
-                data = self._read_nowait_chunk(n)
+                data = self._read_nowait_chunk(
+                    ichar - offset + seplen - 1 if ichar else -1
+                )
                 chunk += data
                 chunk_size += len(data)
-                if n != -1:
+                if ichar:
                     not_enough = False
 
                 if chunk_size > max_size:
@@ -743,7 +732,7 @@ class DataQueue(Generic[_T]):
             self._waiter = self._loop.create_future()
             try:
                 await self._waiter
-            except (asyncio.CancelledError, TimeoutError):
+            except (asyncio.CancelledError, asyncio.TimeoutError):
                 self._waiter = None
                 raise
         if self._buffer:

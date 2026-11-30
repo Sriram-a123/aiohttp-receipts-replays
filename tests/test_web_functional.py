@@ -5,10 +5,10 @@ import json
 import os
 import pathlib
 import socket
+import sys
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from contextlib import suppress
-from functools import partial
 from typing import NoReturn
 from unittest import mock
 
@@ -211,6 +211,7 @@ async def test_response_before_complete(aiohttp_client: AiohttpClient) -> None:
     resp.release()
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Needs Task.cancelling()")
 async def test_cancel_shutdown(aiohttp_client: AiohttpClient) -> None:
     async def handler(request: web.Request) -> web.Response:
         t = asyncio.create_task(request.protocol.shutdown())
@@ -1803,13 +1804,13 @@ async def test_http1_pipelined_queue_resumes_after_drain(
     handled: list[str] = []
     all_handled = asyncio.Event()
 
-    resume = RequestHandler._resume_reading_if_drained
+    resume = RequestHandler._resume_msg_queue_reading
 
     def observe_resume(self: RequestHandler[web.Request]) -> None:
         resume(self)
         resumed.set()
 
-    monkeypatch.setattr(RequestHandler, "_resume_reading_if_drained", observe_resume)
+    monkeypatch.setattr(RequestHandler, "_resume_msg_queue_reading", observe_resume)
 
     async def handler(request: web.Request) -> web.Response:
         if request.path == "/first":
@@ -1928,7 +1929,7 @@ async def test_upgrade_tail_is_byte_limited(
         data_received(self, data)
         if self._message_tail:
             max_tail = max(max_tail, len(self._message_tail))
-            if self._buffer_paused:
+            if self._msg_queue_paused:
                 reading_paused.set()
 
     monkeypatch.setattr(RequestHandler, "data_received", observe_data_received)
@@ -1973,8 +1974,7 @@ async def test_upgrade_tail_is_byte_limited(
                 await sender
     finally:
         release_handler.set()
-        # Abort so the server doesn't get stuck waiting for the client to read.
-        writer.transport.abort()
+        writer.close()
         with suppress(ConnectionResetError, BrokenPipeError):
             await writer.wait_closed()
 
@@ -2004,7 +2004,7 @@ async def test_upgrade_tail_resumes_reading_after_websocket_prepare(
 
     def observe_data_received(self: RequestHandler[web.Request], data: bytes) -> None:
         data_received(self, data)
-        if self._buffer_paused:
+        if self._msg_queue_paused:
             reading_paused.set()
 
     monkeypatch.setattr(RequestHandler, "data_received", observe_data_received)
@@ -2059,10 +2059,7 @@ async def test_upgrade_tail_resumes_reading_after_websocket_prepare(
 
         for _ in range(frames):
             await ws_writer.send_frame(frame_payload.encode(), WSMsgType.TEXT)
-        # Write an immutable snapshot: zero-copy selector transports hold
-        # buffer exports of the written object until flushed, which would
-        # make the clear() below raise BufferError.
-        writer.write(bytes(encoded))
+        writer.write(encoded)
         await writer.drain()
         await asyncio.wait_for(reading_paused.wait(), 5)
 
@@ -2070,7 +2067,7 @@ async def test_upgrade_tail_resumes_reading_after_websocket_prepare(
         # handover to the websocket resumes the transport.
         encoded.clear()
         await ws_writer.send_frame(b"last", WSMsgType.TEXT)
-        writer.write(bytes(encoded))
+        writer.write(encoded)
         await writer.drain()
         release_handler.set()
 
@@ -2120,118 +2117,6 @@ async def test_bad_pipelined_data_behind_declined_upgrade_answers_400(
     # A 400 only follows if the parse error was reported instead of escaping,
     # and "declined" only arrives if it did not abort this response first.
     assert b" 400 " in response, response
-
-
-async def test_pipelined_requests_after_deferred_upgrade_are_served(
-    aiohttp_server: AiohttpServer,
-) -> None:
-    pipelined_requests = MAX_MSG_QUEUE_SIZE + 8
-    body = b"b" * 8192
-    handled: list[str] = []
-
-    async def upgrade_handler(request: web.Request) -> web.Response:
-        # Deliberately never reads request.content, so the upgrade stays pending.
-        handled.append(request.path)
-        return web.Response(text="declined")
-
-    async def plain_handler(request: web.Request) -> web.Response:
-        handled.append(request.path)
-        return web.Response(text=f"ok:{request.path}")
-
-    app = web.Application()
-    app.router.add_post("/up", upgrade_handler)
-    app.router.add_get("/{tail:.*}", plain_handler)
-    # Small enough that the unread body pauses the parser mid-message.
-    server = await aiohttp_server(app, read_bufsize=1024, lingering_time=10.0)
-
-    reader, writer = await asyncio.open_connection(server.host, server.port)
-    try:
-        writer.write(
-            b"POST /up HTTP/1.1\r\nHost: localhost\r\n"
-            b"Connection: Upgrade\r\nUpgrade: websocket\r\n"
-            b"Content-Length: "
-            + str(len(body)).encode()
-            + b"\r\n\r\n"
-            + body
-            + b"".join(
-                f"GET /r{i} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode()
-                for i in range(pipelined_requests)
-            )
-        )
-        await writer.drain()
-
-        # Only ever dispatched if the drained body's tail was replayed.
-        first = await asyncio.wait_for(reader.readuntil(b"declined"), 5)
-        last = f"ok:/r{pipelined_requests - 1}".encode()
-        responses = first + await asyncio.wait_for(reader.readuntil(last), 10)
-    finally:
-        writer.close()
-        with suppress(ConnectionResetError, BrokenPipeError):
-            await writer.wait_closed()
-
-    expected = ["/up"] + [f"/r{i}" for i in range(pipelined_requests)]
-    assert handled == expected
-    # One response per request, so a duplicate dispatch cannot hide behind a
-    # readuntil() that already found what it wanted.
-    assert responses.count(b"HTTP/1.1 ") == len(expected), responses[:200]
-
-
-async def test_websocket_prepared_with_unread_body_does_not_stall(
-    aiohttp_server: AiohttpServer,
-) -> None:
-    """Upgrading with the request body unread must leave the socket readable.
-
-    The body's stream pauses reading when nobody drains it, and with the parser
-    stopped mid-message that hold is never lifted by the stream itself. Handing
-    the connection to the websocket has to release it, or the transport stays
-    paused and the websocket never receives a frame -- with keep-alive disabled
-    for the upgrade, nothing would ever reap the connection either.
-    """
-    body = b"b" * 8192
-    echoed: list[str] = []
-
-    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
-        # Deliberately never reads request.content.
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        async for msg in ws:  # pragma: no branch
-            assert isinstance(msg.data, str)
-            echoed.append(msg.data)
-            await ws.send_str(f"echo:{msg.data}")
-            break
-        return ws
-
-    app = web.Application()
-    app.router.add_post("/ws", ws_handler)
-    server = await aiohttp_server(app, read_bufsize=1024)
-
-    reader, writer = await asyncio.open_connection(server.host, server.port)
-    try:
-        writer.write(
-            b"POST /ws HTTP/1.1\r\nHost: localhost\r\n"
-            b"Connection: Upgrade\r\nUpgrade: websocket\r\n"
-            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-            b"Sec-WebSocket-Version: 13\r\n"
-            b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
-        )
-        await writer.drain()
-        await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
-
-        # Sent after the handshake, so it is only read if the hold was released.
-        ws_writer = WebSocketWriter(
-            mock.Mock(_paused=False),
-            writer.transport,
-            use_mask=True,
-        )
-        await ws_writer.send_frame(b"hi", WSMsgType.TEXT)
-        await writer.drain()
-        await asyncio.wait_for(reader.readuntil(b"echo:hi"), 5)
-    finally:
-        writer.close()
-        with suppress(ConnectionResetError, BrokenPipeError):
-            await writer.wait_closed()
-
-    assert echoed == ["hi"]
 
 
 async def test_declined_websocket_upgrade_reads_body(
@@ -2344,48 +2229,6 @@ async def test_unread_compressed_body_drain_is_bounded(
     assert max(drain_reads) < decompressed_size
 
 
-async def test_absolute_form_target_does_not_spoof_scheme(
-    aiohttp_server: AiohttpServer,
-) -> None:
-    """A plaintext absolute-form target with https must not look secure."""
-
-    async def handler(request: web.Request) -> web.Response:
-        return web.json_response(
-            {
-                "scheme": request.scheme,
-                "secure": request.secure,
-                "url": str(request.url),
-                "host": request.host,
-            }
-        )
-
-    app = web.Application()
-    app.router.add_get("/probe", handler)
-    server = await aiohttp_server(app)
-
-    reader, writer = await asyncio.open_connection(server.host, server.port)
-    try:
-        writer.write(
-            b"GET https://trusted.example/probe HTTP/1.1\r\n"
-            b"Host: trusted.example\r\n"
-            b"Connection: close\r\n\r\n"
-        )
-        await writer.drain()
-        raw = await asyncio.wait_for(reader.read(), 5)
-    finally:
-        writer.close()
-        with suppress(ConnectionResetError, BrokenPipeError):
-            await writer.wait_closed()
-
-    assert raw.startswith(b"HTTP/1.1 200 ")
-    assert json.loads(raw.split(b"\r\n\r\n", 1)[1]) == {
-        "scheme": "http",
-        "secure": False,
-        "url": "http://trusted.example/probe",
-        "host": "trusted.example",
-    }
-
-
 async def test_app_max_client_size(aiohttp_client: AiohttpClient) -> None:
     async def handler(request: web.Request) -> NoReturn:
         await request.post()
@@ -2423,62 +2266,6 @@ async def test_app_max_client_size_form(aiohttp_client: AiohttpClient) -> None:
         assert resp.status == 413
         resp_text = await resp.text()
     assert "Maximum request body size 1048576 exceeded" in resp_text
-
-
-def _multipart_form(count: int) -> aiohttp.FormData:
-    form = aiohttp.FormData(default_to_multipart=True)
-    for i in range(count):
-        form.add_field(f"f{i}", "v")
-    return form
-
-
-@pytest.mark.parametrize(
-    ("make_app", "make_data", "expected_status", "expected_text"),
-    [
-        (
-            partial(web.Application, client_max_fields=2),
-            partial(dict, a="1", b="2", c="3"),
-            413,
-            "2 exceeded",
-        ),
-        (
-            partial(web.Application, client_max_fields=2),
-            partial(_multipart_form, 3),
-            413,
-            "2 exceeded",
-        ),
-        (
-            partial(web.Application, client_max_fields=0),
-            partial(dict, {f"f{i}": "v" for i in range(5)}),
-            200,
-            "5",
-        ),
-        (
-            web.Application,
-            partial(dict, {f"f{i}": "v" for i in range(1001)}),
-            413,
-            "1000 exceeded",
-        ),
-    ],
-)
-async def test_app_max_client_fields(
-    aiohttp_client: AiohttpClient,
-    make_app: Callable[[], web.Application],
-    make_data: Callable[[], object],
-    expected_status: int,
-    expected_text: str,
-) -> None:
-    async def handler(request: web.Request) -> web.Response:
-        form = await request.post()
-        return web.Response(text=str(len(form)))
-
-    app = make_app()
-    app.router.add_post("/", handler)
-    client = await aiohttp_client(app)
-
-    async with client.post("/", data=make_data()) as resp:
-        assert resp.status == expected_status
-        assert expected_text in await resp.text()
 
 
 async def test_app_max_client_size_adjusted(aiohttp_client: AiohttpClient) -> None:
@@ -2663,9 +2450,7 @@ async def test_post_max_client_size_counts_undecoded_bytes(
         assert resp.status == 413
 
 
-@pytest.mark.skipif(
-    not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd to identify fds"
-)
+@pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="needs /dev/fd to count fds")
 @pytest.mark.parametrize(
     ("parts", "part_body", "expected_fds"),
     (
@@ -2679,22 +2464,10 @@ async def test_post_file_fields_descriptor_cost(
 ) -> None:
     """Only a part past the spool size may cost a descriptor."""
 
-    def deleted_file_fds() -> set[tuple[str, str]]:
-        """(fd, symlink target) pairs for open fds backed by deleted files."""
-        fds = set()
-        for name in os.listdir("/proc/self/fd"):
-            try:
-                target = os.readlink(f"/proc/self/fd/{name}")
-            except OSError:
-                continue  # closed between listdir and readlink
-            if target.endswith("(deleted)"):
-                fds.add((name, target))
-        return fds
-
     async def handler(request: web.Request) -> web.Response:
-        before = await asyncio.to_thread(deleted_file_fds)
+        before = set(await asyncio.to_thread(os.listdir, "/dev/fd"))
         data = await request.post()
-        after = await asyncio.to_thread(deleted_file_fds)
+        after = set(await asyncio.to_thread(os.listdir, "/dev/fd"))
         assert len(data) == parts
         return web.Response(text=str(len(after - before)))
 

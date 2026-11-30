@@ -27,7 +27,6 @@ from typing import (
     Literal,
     TypedDict,
     TypeVar,
-    Unpack,
     final,
     overload,
 )
@@ -66,7 +65,6 @@ from .client_exceptions import (
     ServerTimeoutError,
     SocketTimeoutError,
     TooManyRedirects,
-    UploadAbortedError,
     WSMessageTypeError,
     WSServerHandshakeError,
 )
@@ -79,7 +77,6 @@ from .client_reqrep import (
     Fingerprint,
     RequestInfo,
     ResponseParams,
-    UploadTracker,
 )
 from .client_ws import (
     DEFAULT_WS_CLIENT_TIMEOUT,
@@ -87,7 +84,7 @@ from .client_ws import (
     ClientWSTimeout,
 )
 from .connector import BaseConnector, NamedPipeConnector, TCPConnector, UnixConnector
-from .cookiejar import CookieJar, _UnlimitedCookieJar
+from .cookiejar import CookieJar
 from .helpers import (
     _SENTINEL,
     DEFAULT_CHUNK_SIZE,
@@ -140,14 +137,12 @@ __all__ = (
     "ServerTimeoutError",
     "SocketTimeoutError",
     "TooManyRedirects",
-    "UploadAbortedError",
     "WSServerHandshakeError",
     # client_reqrep
     "ClientRequest",
     "ClientResponse",
     "Fingerprint",
     "RequestInfo",
-    "UploadTracker",
     # connector
     "BaseConnector",
     "TCPConnector",
@@ -169,20 +164,8 @@ if TYPE_CHECKING:
 else:
     SSLContext = None
 
-# URL parsers strip leading and trailing C0 control characters and spaces and
-# drop tabs and newlines before splitting a URL.
-_C0_CONTROL_OR_SPACE = "".join(map(chr, range(0x21)))
-_REMOVE_TAB_OR_NEWLINE = str.maketrans("", "", "\t\n\r")
-
-
-def _has_no_authority(location: str, scheme: str) -> bool:
-    """Tell if a URL with a scheme has no "//" after the scheme.
-
-    Browsers read a backslash like a slash there for http and https.
-    """
-    location = location.strip(_C0_CONTROL_OR_SPACE).translate(_REMOVE_TAB_OR_NEWLINE)
-    rest = location[len(scheme) + 1 : len(scheme) + 3]
-    return rest[:1] not in ("/", "\\") or rest[1:] not in ("/", "\\")
+if sys.version_info >= (3, 11) and TYPE_CHECKING:
+    from typing import Unpack
 
 
 class _RequestOptions(TypedDict, total=False):
@@ -211,7 +194,6 @@ class _RequestOptions(TypedDict, total=False):
     max_field_size: int | None
     max_headers: int | None
     middlewares: Sequence[ClientMiddlewareType] | None
-    upload_tracker: UploadTracker | None
 
 
 class _WSConnectOptions(TypedDict, total=False):
@@ -247,46 +229,14 @@ _RetType_co = TypeVar(
 _CharsetResolver = Callable[[ClientResponse, bytes], str]
 
 
-class _SessionOptions(TypedDict, total=False):
-    base_url: StrOrURL | None
-    connector: BaseConnector | None
-    cookies: LooseCookies | None
-    headers: LooseHeaders | None
-    proxy: StrOrURL | None
-    ssl: SSLContext | bool | Fingerprint
-    skip_auto_headers: Iterable[str] | None
-    json_serialize: JSONEncoder
-    json_serialize_bytes: JSONBytesEncoder | None
-    request_class: type[ClientRequest]
-    response_class: type[ClientResponse]
-    ws_response_class: type[ClientWebSocketResponse]
-    version: HttpVersion
-    connector_owner: bool
-    raise_for_status: bool | Callable[[ClientResponse], Awaitable[None]]
-    timeout: "_SENTINEL | ClientTimeout | None"
-    auto_decompress: bool
-    trust_env: bool
-    requote_redirect_url: bool
-    trace_configs: list[TraceConfig[object]] | None
-    read_bufsize: int
-    max_line_size: int
-    max_field_size: int
-    max_headers: int
-    fallback_charset_resolver: _CharsetResolver
-    middlewares: Sequence[ClientMiddlewareType]
-    ssl_shutdown_timeout: _SENTINEL | None | float
-
-
 # Module-level (not a closure) so it has a stable identity for the
 # ``_cached_build_client_middlewares`` cache key.
 async def _connect_and_send_request(req: ClientRequest) -> ClientResponse:
     connector = req._session._connector
     assert connector is not None
-    if (tracker := req._upload_tracker) is not None:
-        req._upload_gen = tracker._attempt_started()
     try:
         conn = await connector.connect(req, traces=req._traces, timeout=req._timeout)
-    except TimeoutError as exc:
+    except asyncio.TimeoutError as exc:
         raise ConnectionTimeoutError(f"Connection timeout to host {req.url}") from exc
 
     assert conn.protocol is not None
@@ -489,7 +439,7 @@ class ClientSession:
                 context["source_traceback"] = self._source_traceback
             self._loop.call_exception_handler(context)
 
-    if TYPE_CHECKING:
+    if sys.version_info >= (3, 11) and TYPE_CHECKING:
 
         def request(
             self,
@@ -544,128 +494,115 @@ class ClientSession:
         max_field_size: int | None = None,
         max_headers: int | None = None,
         middlewares: Sequence[ClientMiddlewareType] | None = None,
-        upload_tracker: UploadTracker | None = None,
     ) -> ClientResponse:
         # NOTE: timeout clamps existing connect and read timeouts.  We cannot
         # set the default to None because we need to detect if the user wants
         # to use the existing timeouts by setting timeout to None.
 
-        # Bound outside the settle-guaranteeing try block: a rebind error
-        # must not settle a tracker owned by another request.
-        if upload_tracker is not None:
-            upload_tracker._bind()
+        if self.closed:
+            raise RuntimeError("Session is closed")
 
-        tm: TimeoutHandle | None = None
-        handle: asyncio.TimerHandle | None = None
-        # Only traces that saw send_request_start; they must also see a terminal event.
-        traces: list[Trace] = []
-        req: ClientRequest | None = None
-        resp: ClientResponse | None = None
+        method = method.upper()
+
+        if ssl is sentinel:
+            ssl = self._default_ssl
+        if not isinstance(ssl, SSL_ALLOWED_TYPES):
+            raise TypeError(
+                "ssl should be SSLContext, Fingerprint, or bool, "
+                f"got {ssl!r} instead."
+            )
+
+        if data is not None and json is not None:
+            raise ValueError(
+                "data and json parameters can not be used at the same time"
+            )
+        elif json is not None:
+            if self._json_serialize_bytes is not None:
+                data = payload.JsonBytesPayload(json, dumps=self._json_serialize_bytes)
+            else:
+                data = payload.JsonPayload(json, dumps=self._json_serialize)
+
+        redirects = 0
+        history: list[ClientResponse] = []
+        version = self._version
+        params = params or {}
+
+        # Merge with default headers and transform to CIMultiDict
+        headers = self._prepare_headers(headers)
+
         try:
-            if self.closed:
-                raise RuntimeError("Session is closed")
+            url = self._build_url(str_or_url)
+        except ValueError as e:
+            raise InvalidUrlClientError(str_or_url) from e
 
-            method = method.upper()
+        assert self._connector is not None
+        if url.scheme not in self._connector.allowed_protocol_schema_set:
+            raise NonHttpUrlClientError(url)
 
-            if ssl is sentinel:
-                ssl = self._default_ssl
-            if not isinstance(ssl, SSL_ALLOWED_TYPES):
-                raise TypeError(
-                    "ssl should be SSLContext, Fingerprint, or bool, "
-                    f"got {ssl!r} instead."
-                )
+        skip_headers: Iterable[istr] | None
+        if skip_auto_headers is not None:
+            skip_headers = {
+                istr(i) for i in skip_auto_headers
+            } | self._skip_auto_headers
+        elif self._skip_auto_headers:
+            skip_headers = self._skip_auto_headers
+        else:
+            skip_headers = None
 
-            if data is not None and json is not None:
-                raise ValueError(
-                    "data and json parameters can not be used at the same time"
-                )
-            elif json is not None:
-                if self._json_serialize_bytes is not None:
-                    data = payload.JsonBytesPayload(
-                        json, dumps=self._json_serialize_bytes
-                    )
-                else:
-                    data = payload.JsonPayload(json, dumps=self._json_serialize)
+        if proxy is None:
+            proxy = self._default_proxy
 
-            redirects = 0
-            history: list[ClientResponse] = []
-            version = self._version
-            params = params or {}
-
-            # Merge with default headers and transform to CIMultiDict
-            headers = self._prepare_headers(headers)
-
+        resolved_proxy_headers: CIMultiDict[str] | None
+        if proxy is None:
+            resolved_proxy_headers = None
+        else:
+            resolved_proxy_headers = self._prepare_headers(proxy_headers)
             try:
-                url = self._build_url(str_or_url)
+                proxy = URL(proxy)
             except ValueError as e:
-                raise InvalidUrlClientError(str_or_url) from e
+                raise InvalidURL(proxy) from e
 
-            assert self._connector is not None
-            if url.scheme not in self._connector.allowed_protocol_schema_set:
-                raise NonHttpUrlClientError(url)
+        if timeout is sentinel or timeout is None:
+            real_timeout: ClientTimeout = self._timeout
+        else:
+            real_timeout = timeout
+        # timeout is cumulative for all request operations
+        # (request, redirects, responses, data consuming)
+        tm = TimeoutHandle(
+            self._loop, real_timeout.total, ceil_threshold=real_timeout.ceil_threshold
+        )
+        handle = tm.start()
 
-            skip_headers: Iterable[istr] | None
-            if skip_auto_headers is not None:
-                skip_headers = {
-                    istr(i) for i in skip_auto_headers
-                } | self._skip_auto_headers
-            elif self._skip_auto_headers:
-                skip_headers = self._skip_auto_headers
-            else:
-                skip_headers = None
+        if read_bufsize is None:
+            read_bufsize = self._read_bufsize
 
-            if proxy is None:
-                proxy = self._default_proxy
+        if auto_decompress is None:
+            auto_decompress = self._auto_decompress
 
-            resolved_proxy_headers: CIMultiDict[str] | None
-            if proxy is None:
-                resolved_proxy_headers = None
-            else:
-                resolved_proxy_headers = self._prepare_headers(proxy_headers)
-                try:
-                    proxy = URL(proxy)
-                except ValueError as e:
-                    raise InvalidURL(proxy) from e
+        if max_line_size is None:
+            max_line_size = self._max_line_size
 
-            real_timeout = (
-                self._timeout if timeout is sentinel or timeout is None else timeout
+        if max_field_size is None:
+            max_field_size = self._max_field_size
+
+        if max_headers is None:
+            max_headers = self._max_headers
+
+        traces = [
+            Trace(
+                self,
+                trace_config,
+                trace_config.trace_config_ctx(trace_request_ctx=trace_request_ctx),
             )
-            # timeout is cumulative for all request operations
-            # (request, redirects, responses, data consuming)
-            tm = TimeoutHandle(
-                self._loop,
-                real_timeout.total,
-                ceil_threshold=real_timeout.ceil_threshold,
-            )
-            handle = tm.start()
+            for trace_config in self._trace_configs
+        ]
 
-            if read_bufsize is None:
-                read_bufsize = self._read_bufsize
+        for trace in traces:
+            await trace.send_request_start(method, url.update_query(params), headers)
 
-            if auto_decompress is None:
-                auto_decompress = self._auto_decompress
-
-            if max_line_size is None:
-                max_line_size = self._max_line_size
-
-            if max_field_size is None:
-                max_field_size = self._max_field_size
-
-            if max_headers is None:
-                max_headers = self._max_headers
-
-            for trace_config in self._trace_configs:
-                trace = Trace(
-                    self,
-                    trace_config,
-                    trace_config.trace_config_ctx(trace_request_ctx=trace_request_ctx),
-                )
-                await trace.send_request_start(
-                    method, url.update_query(params), headers
-                )
-                traces.append(trace)
-
-            timer = tm.timer()
+        timer = tm.timer()
+        req: ClientRequest | None = None
+        try:
             with timer:
                 # https://www.rfc-editor.org/rfc/rfc9112.html#name-retrying-requests
                 retry_persistent_connection = (
@@ -709,10 +646,9 @@ class ClientSession:
                     all_cookies = self._cookie_jar.filter_cookies(url)
 
                     if cookies is not None:
-                        tmp_cookie_jar = _UnlimitedCookieJar(
+                        tmp_cookie_jar = CookieJar(
                             unsafe=self._cookie_jar.unsafe,
                             quote_cookie=self._cookie_jar.quote_cookie,
-                            treat_as_secure_origin=self._cookie_jar.treat_as_secure_origin,
                         )
                         tmp_cookie_jar.update_cookies(cookies)
                         req_cookies = tmp_cookie_jar.filter_cookies(url)
@@ -773,7 +709,6 @@ class ClientSession:
                         traces=traces,
                         trust_env=self.trust_env,
                     )
-                    req._upload_tracker = upload_tracker
 
                     # Apply middleware (if any) - per-request middleware overrides session middleware
                     effective_middlewares = (
@@ -897,11 +832,7 @@ class ClientSession:
                                 await req._body.close()
                             resp.close()
                             raise NonHttpUrlRedirectClientError(r_url)
-                        elif not scheme or (
-                            scheme == url.scheme and _has_no_authority(r_url, scheme)
-                        ):
-                            # "http:/path" or "http:path" is a reference to
-                            # the current URL, as browsers resolve it.
+                        elif not scheme:
                             parsed_redirect_url = url.join(parsed_redirect_url)
 
                         try:
@@ -952,35 +883,25 @@ class ClientSession:
                 await trace.send_request_end(
                     method, url.update_query(params), headers, resp
                 )
-            if upload_tracker is not None:
-                upload_tracker._finalize()
             return resp
 
         except BaseException as e:
             # cleanup timer
-            if tm is not None:
-                tm.close()
+            tm.close()
             if handle:
                 handle.cancel()
-
-            if upload_tracker is not None:
-                upload_tracker._finalize()
-
-            if resp is not None:
-                # A failure occurred after the response was received.
-                resp.close()
+                handle = None
 
             if req is not None and req._body is not None:
                 await req._body.close()
 
             for trace in traces:
-                # url and headers are bound whenever traces is non-empty.
                 await trace.send_request_exception(
-                    method, url.update_query(params), headers, e  # type: ignore[possibly-undefined, arg-type]
+                    method, url.update_query(params), headers, e
                 )
             raise
 
-    if TYPE_CHECKING:
+    if sys.version_info >= (3, 11) and TYPE_CHECKING:
 
         @overload
         def ws_connect(
@@ -1055,7 +976,7 @@ class ClientSession:
             )
         )
 
-    if TYPE_CHECKING:
+    if sys.version_info >= (3, 11) and TYPE_CHECKING:
 
         @overload
         async def _ws_connect(
@@ -1289,14 +1210,14 @@ class ClientSession:
                 compress=compress,
                 client_notakeover=notakeover,
             )
-            ws_resp._parser = WebSocketReader(
+            parser = WebSocketReader(
                 reader,
                 max_msg_size,
                 compress=bool(compress),
                 decode_text=decode_text,
             )
             cb = None if heartbeat is None else ws_resp._on_data_received
-            conn_proto.set_parser(ws_resp._parser, reader, data_received_cb=cb)
+            conn_proto.set_parser(parser, reader, data_received_cb=cb)
             return ws_resp
 
     def _prepare_headers(self, headers: LooseHeaders | None) -> "CIMultiDict[str]":
@@ -1327,7 +1248,7 @@ class ClientSession:
         except LookupError:
             return None
 
-    if TYPE_CHECKING:
+    if sys.version_info >= (3, 11) and TYPE_CHECKING:
 
         def get(
             self,
@@ -1615,7 +1536,7 @@ class _SessionRequestContextManager:
         await self._session.close()
 
 
-if TYPE_CHECKING:
+if sys.version_info >= (3, 11) and TYPE_CHECKING:
 
     def request(
         method: str,

@@ -1,6 +1,5 @@
 import asyncio
 import io
-import math
 import os
 import pathlib
 import sys
@@ -10,7 +9,7 @@ from enum import Enum, auto
 from mimetypes import MimeTypes
 from stat import S_ISREG
 from types import MappingProxyType
-from typing import TYPE_CHECKING, BinaryIO, Final
+from typing import TYPE_CHECKING, BinaryIO, Final, Optional
 
 from . import hdrs
 from .abc import AbstractStreamWriter
@@ -37,7 +36,7 @@ except ImportError:
     aiofastnet = None  # type: ignore[assignment]
 
 
-_T_OnChunkSent = Callable[[bytes], Awaitable[None]] | None
+_T_OnChunkSent = Optional[Callable[[bytes], Awaitable[None]]]
 
 
 NOSENDFILE: Final[bool] = bool(os.environ.get("AIOHTTP_NOSENDFILE"))
@@ -92,15 +91,11 @@ class FileResponse(StreamResponse):
         status: int = 200,
         reason: str | None = None,
         headers: LooseHeaders | None = None,
-        text_charset: str | None = None,
     ) -> None:
         super().__init__(status=status, reason=reason, headers=headers)
 
         self._path = pathlib.Path(path)
         self._chunk_size = chunk_size
-        if text_charset == "":
-            raise ValueError("text_charset must not be an empty string")
-        self._text_charset = text_charset
 
     def _seek_and_read(self, fobj: BinaryIO, offset: int, chunk_size: int) -> bytes:
         fobj.seek(offset)
@@ -310,26 +305,10 @@ class FileResponse(StreamResponse):
         file_mtime: float = st.st_mtime
         count: int = file_size
         start: int | None = None
-        etag_value = f"{st.st_mtime_ns:x}-{st.st_size:x}"
 
-        # https://www.rfc-editor.org/info/rfc9110/#name-if-range
-        if_range = request.if_range
-        if isinstance(if_range, ETag):
-            # https://www.rfc-editor.org/info/rfc9110/#section-13.1.5-12.1
-            range_applies = not if_range.is_weak and if_range.value == etag_value
-        elif if_range is not None:
-            # https://www.rfc-editor.org/info/rfc9110/#section-13.1.5-10.2
-            # Last-Modified is emitted as math.ceil(mtime), so the strong
-            # comparison is against that same rounded value.
-            range_applies = math.ceil(file_mtime) == if_range.timestamp()
-        else:
-            # A malformed validator can't match the current representation,
-            # so only an absent header lets the Range through.
-            range_applies = hdrs.IF_RANGE not in request.headers
-
-        if range_applies:
+        if (ifrange := request.if_range) is None or file_mtime <= ifrange.timestamp():
             # If-Range header check:
-            # condition = cached validator matches current representation.
+            # condition = cached date >= last modification date
             # return 206 if True else 200.
             # if False:
             #   Range header would not be processed, return 200
@@ -402,10 +381,7 @@ class FileResponse(StreamResponse):
                 guesser = CONTENT_TYPES.guess_file_type
             else:
                 guesser = CONTENT_TYPES.guess_type
-            content_type = guesser(self._path)[0] or FALLBACK_CONTENT_TYPE
-            self.content_type = content_type
-            if self._text_charset is not None and content_type.startswith("text/"):
-                self.charset = self._text_charset
+            self.content_type = guesser(self._path)[0] or FALLBACK_CONTENT_TYPE
 
         if file_encoding:
             self._headers[hdrs.CONTENT_ENCODING] = file_encoding
@@ -415,7 +391,7 @@ class FileResponse(StreamResponse):
             # compress.
             self._compression = False
 
-        self.etag = etag_value
+        self.etag = f"{st.st_mtime_ns:x}-{st.st_size:x}"
         self.last_modified = file_mtime
         self.content_length = count
 

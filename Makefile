@@ -107,17 +107,17 @@ mypy:
 
 .PHONY: test
 test: .develop
-	@pytest -q --no-cov --numprocesses=0
+	@pytest -q
 
 .PHONY: vtest
 vtest: .develop
-	@pytest -s -v --numprocesses=0
-	@python -X dev -m pytest --cov-append -s -v --numprocesses=0 -m dev_mode
+	@pytest -s -v
+	@python -X dev -m pytest --cov-append -s -v -m dev_mode
 
 .PHONY: vvtest
 vvtest: .develop
-	@pytest -vv --numprocesses=0
-	@python -X dev -m pytest --cov-append -s -vv --numprocesses=0 -m dev_mode
+	@pytest -vv
+	@python -X dev -m pytest --cov-append -s -vv -m dev_mode
 
 .PHONY: cov-dev
 cov-dev: .develop

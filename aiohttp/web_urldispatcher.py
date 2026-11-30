@@ -1,7 +1,6 @@
 import abc
 import asyncio
 import base64
-import fnmatch
 import functools
 import hashlib
 import html
@@ -24,7 +23,7 @@ from collections.abc import (
 from pathlib import Path
 from re import Pattern
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, NoReturn, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, NoReturn, Optional, TypedDict, cast
 
 from yarl import URL
 
@@ -75,7 +74,7 @@ PATH_SEP: Final[str] = re.escape("/")
 IS_WINDOWS: Final[bool] = platform.system() == "Windows"
 
 _ExpectHandler = Callable[[Request], Awaitable[StreamResponse | None]]
-_Resolve = tuple["UrlMappingMatchInfo | None", set[str]]
+_Resolve = tuple[Optional["UrlMappingMatchInfo"], set[str]]
 
 html_escape = functools.partial(html.escape, quote=True)
 
@@ -509,7 +508,6 @@ class StaticResource(PrefixResource):
         name: str | None = None,
         expect_handler: _ExpectHandler | None = None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
-        text_charset: str | None = None,
         show_index: bool = False,
         break_symlink_sandbox: bool = False,
         append_version: bool = False,
@@ -524,9 +522,6 @@ class StaticResource(PrefixResource):
         self._directory = directory
         self._show_index = show_index
         self._chunk_size = chunk_size
-        if text_charset == "":
-            raise ValueError("text_charset must not be an empty string")
-        self._text_charset = text_charset
         self._break_symlink_sandbox = break_symlink_sandbox
         self._expect_handler = expect_handler
         self._append_version = append_version
@@ -672,9 +667,7 @@ class StaticResource(PrefixResource):
             raise HTTPForbidden() from error
 
         # Return the file response, which handles all other checks.
-        return FileResponse(
-            file_path, chunk_size=self._chunk_size, text_charset=self._text_charset
-        )
+        return FileResponse(file_path, chunk_size=self._chunk_size)
 
     def _directory_as_html(self, dir_path: Path) -> str:
         """returns directory's index as html."""
@@ -800,17 +793,13 @@ class Domain(AbstractRuleMatching):
         return f"{url.raw_host}:{url.port}"
 
     async def match(self, request: Request) -> bool:
-        # https://www.rfc-editor.org/info/rfc9112/#section-3.2.2-8
-        is_absolute = request._message.url.absolute
-        host = request.host if is_absolute else request.headers.get(hdrs.HOST)
+        host = request.headers.get(hdrs.HOST)
         if not host:
             return False
         return self.match_domain(host)
 
     def match_domain(self, host: str) -> bool:
-        host = host.lower()
-        # The port only matters when the domain was registered with one.
-        return host == self._domain or host.partition(":")[0] == self._domain
+        return host.lower() == self._domain
 
     def get_info(self) -> _InfoDict:
         return {"domain": self._domain}
@@ -821,21 +810,15 @@ class MaskDomain(Domain):
 
     def __init__(self, domain: str) -> None:
         super().__init__(domain)
-        self._pattern = (
-            self._domain.replace(".", r"\.").replace("*", "[^:]*") + "(:.*)?"
-        )
-        host_mask, _, self._port = self._domain.partition(":")
-        self._mask = re.compile(fnmatch.translate(host_mask), re.I)
+        mask = self._domain.replace(".", r"\.").replace("*", ".*")
+        self._mask = re.compile(mask)
 
     @property
     def canonical(self) -> str:
-        return self._pattern
+        return self._mask.pattern
 
     def match_domain(self, host: str) -> bool:
-        hostname, _, port = host.partition(":")
-        if self._port and port != self._port:
-            return False
-        return self._mask.match(hostname) is not None
+        return self._mask.fullmatch(host) is not None
 
 
 class MatchedSubAppResource(PrefixedSubAppResource):
@@ -1153,7 +1136,6 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
         name: str | None = None,
         expect_handler: _ExpectHandler | None = None,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
-        text_charset: str | None = None,
         show_index: bool = False,
         break_symlink_sandbox: bool = False,
         append_version: bool = False,
@@ -1173,7 +1155,6 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
             name=name,
             expect_handler=expect_handler,
             chunk_size=chunk_size,
-            text_charset=text_charset,
             show_index=show_index,
             break_symlink_sandbox=break_symlink_sandbox,
             append_version=append_version,
