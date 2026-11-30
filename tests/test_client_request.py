@@ -2306,3 +2306,25 @@ async def test_empty_body_isolation_after_update(
 
     assert ClientRequest._EMPTY_BODY.consumed is False
     assert ClientRequest._EMPTY_BODY.size == 0
+
+
+async def test_timeout_property(make_client_request: _RequestMaker) -> None:
+    timeout = ClientTimeout(total=12, connect=3)
+    req = make_client_request("GET", URL("http://python.org"), timeout=timeout)
+
+    assert req.timeout is timeout
+    assert req.timeout.total == 12
+    assert req.timeout.connect == 3
+
+
+async def test_timeout_property_default(make_client_request: _RequestMaker) -> None:
+    req = make_client_request("GET", URL("http://python.org"))
+
+    assert isinstance(req.timeout, ClientTimeout)
+
+
+async def test_timeout_property_read_only(make_client_request: _RequestMaker) -> None:
+    req = make_client_request("GET", URL("http://python.org"))
+
+    with pytest.raises(AttributeError):
+        req.timeout = ClientTimeout(total=1)  # type: ignore[misc]
