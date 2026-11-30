@@ -184,7 +184,7 @@ class _RequestOptions(TypedDict, total=False):
     read_until_eof: bool
     proxy: StrOrURL | None
     timeout: "ClientTimeout | _SENTINEL | None"
-    ssl: SSLContext | bool | Fingerprint | _SENTINEL
+    ssl: SSLContext | bool | Fingerprint
     server_hostname: str | None
     proxy_headers: LooseHeaders | None
     trace_request_ctx: object
@@ -208,7 +208,7 @@ class _WSConnectOptions(TypedDict, total=False):
     params: Query
     headers: LooseHeaders | None
     proxy: StrOrURL | None
-    ssl: SSLContext | bool | Fingerprint | _SENTINEL
+    ssl: SSLContext | bool | Fingerprint
     server_hostname: str | None
     proxy_headers: LooseHeaders | None
     compress: int
@@ -216,10 +216,7 @@ class _WSConnectOptions(TypedDict, total=False):
 
 
 # https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2
-# https://www.rfc-editor.org/info/rfc10008/#section-1-12
-IDEMPOTENT_METHODS = frozenset(
-    {"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE", "QUERY"}
-)
+IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"})
 
 _RetType_co = TypeVar(
     "_RetType_co",
@@ -286,7 +283,6 @@ class ClientSession:
         "_max_headers",
         "_resolve_charset",
         "_default_proxy",
-        "_default_ssl",
         "_retry_connection",
         "_middlewares",
     )
@@ -299,7 +295,6 @@ class ClientSession:
         cookies: LooseCookies | None = None,
         headers: LooseHeaders | None = None,
         proxy: StrOrURL | None = None,
-        ssl: SSLContext | bool | Fingerprint = True,
         skip_auto_headers: Iterable[str] | None = None,
         json_serialize: JSONEncoder = json.dumps,
         json_serialize_bytes: JSONBytesEncoder | None = None,
@@ -335,12 +330,6 @@ class ClientSession:
             assert self._base_url.absolute, "Only absolute URLs are supported"
         if self._base_url is not None and not self._base_url.path.endswith("/"):
             raise ValueError("base_url must have a trailing '/'")
-
-        if not isinstance(ssl, SSL_ALLOWED_TYPES):
-            raise TypeError(
-                "ssl should be SSLContext, Fingerprint, or bool, "
-                f"got {ssl!r} instead."
-            )
 
         loop = asyncio.get_running_loop()
 
@@ -418,7 +407,6 @@ class ClientSession:
         self._resolve_charset = fallback_charset_resolver
 
         self._default_proxy = proxy
-        self._default_ssl = ssl
         self._retry_connection: bool = True
         self._middlewares = tuple(middlewares)
 
@@ -484,7 +472,7 @@ class ClientSession:
         read_until_eof: bool = True,
         proxy: StrOrURL | None = None,
         timeout: ClientTimeout | _SENTINEL | None = sentinel,
-        ssl: SSLContext | bool | Fingerprint | _SENTINEL = sentinel,
+        ssl: SSLContext | bool | Fingerprint = True,
         server_hostname: str | None = None,
         proxy_headers: LooseHeaders | None = None,
         trace_request_ctx: object = None,
@@ -504,8 +492,6 @@ class ClientSession:
 
         method = method.upper()
 
-        if ssl is sentinel:
-            ssl = self._default_ssl
         if not isinstance(ssl, SSL_ALLOWED_TYPES):
             raise TypeError(
                 "ssl should be SSLContext, Fingerprint, or bool, "
@@ -733,18 +719,10 @@ class ClientSession:
                     ):
                         raise
                     except (ClientOSError, ServerDisconnectedError):
-                        if not retry_persistent_connection:
-                            raise
-                        retry_persistent_connection = False
-                        if data is not None:
-                            # Rebuilding from `data` would resend only the unread
-                            # remainder of a file object; reuse the payload, which
-                            # rewinds itself once the cancelled writer has settled.
-                            await req._close()
-                            if req._body.consumed:
-                                raise
-                            data = req._body
-                        continue
+                        if retry_persistent_connection:
+                            retry_persistent_connection = False
+                            continue
+                        raise
                     except ClientError:
                         raise
                     except OSError as exc:
@@ -848,9 +826,9 @@ class ClientSession:
 
                         if url.origin() != redirect_origin:
                             cookies = None
-                            headers.popall(hdrs.AUTHORIZATION, None)
-                            headers.popall(hdrs.COOKIE, None)
-                            headers.popall(hdrs.PROXY_AUTHORIZATION, None)
+                            headers.pop(hdrs.AUTHORIZATION, None)
+                            headers.pop(hdrs.COOKIE, None)
+                            headers.pop(hdrs.PROXY_AUTHORIZATION, None)
 
                         url = parsed_redirect_url
                         params = {}
@@ -945,7 +923,7 @@ class ClientSession:
         params: Query = None,
         headers: LooseHeaders | None = None,
         proxy: StrOrURL | None = None,
-        ssl: SSLContext | bool | Fingerprint | _SENTINEL = sentinel,
+        ssl: SSLContext | bool | Fingerprint = True,
         server_hostname: str | None = None,
         proxy_headers: LooseHeaders | None = None,
         compress: int = 0,
@@ -1020,7 +998,7 @@ class ClientSession:
         params: Query = None,
         headers: LooseHeaders | None = None,
         proxy: StrOrURL | None = None,
-        ssl: SSLContext | bool | Fingerprint | _SENTINEL = sentinel,
+        ssl: SSLContext | bool | Fingerprint = True,
         server_hostname: str | None = None,
         proxy_headers: LooseHeaders | None = None,
         compress: int = 0,
@@ -1076,7 +1054,7 @@ class ClientSession:
             extstr = ws_ext_gen(compress=compress)
             real_headers[hdrs.SEC_WEBSOCKET_EXTENSIONS] = extstr
 
-        if ssl is not sentinel and not isinstance(ssl, SSL_ALLOWED_TYPES):
+        if not isinstance(ssl, SSL_ALLOWED_TYPES):
             raise TypeError(
                 "ssl should be SSLContext, Fingerprint, or bool, "
                 f"got {ssl!r} instead."

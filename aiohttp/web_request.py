@@ -4,12 +4,12 @@ import io
 import re
 import string
 import sys
+import tempfile
 import types
 from collections.abc import Iterator, Mapping, MutableMapping
 from re import Pattern
 from types import MappingProxyType
 from typing import (
-    IO,
     TYPE_CHECKING,
     Any,
     Final,
@@ -63,31 +63,9 @@ from .web_exceptions import (
 from .web_response import StreamResponse
 
 if sys.version_info >= (3, 11):
-    from tempfile import SpooledTemporaryFile
     from typing import Self
 else:
-    import tempfile
-
     Self = Any
-
-    class SpooledTemporaryFile(tempfile.SpooledTemporaryFile[bytes], io.IOBase):
-        """Make the spooled file satisfy the documented `FileField.file` type.
-
-        `tempfile.SpooledTemporaryFile` only became an `io.IOBase` subclass in
-        3.11 (python/cpython#70363), and never grew the three capability
-        predicates before then. Both underlying files (`io.BytesIO` before
-        rollover, a `w+b` temp file after) are readable, writable and seekable.
-        """
-
-        def readable(self) -> bool:
-            return True
-
-        def writable(self) -> bool:
-            return True
-
-        def seekable(self) -> bool:
-            return True
-
 
 __all__ = ("BaseRequest", "FileField", "Request")
 
@@ -107,18 +85,11 @@ class _CloneKwargs(TypedDict, total=False):
     remote: str
 
 
-# Multipart file parts are buffered in memory and only spilled to a temporary
-# file once they outgrow this size. A temp file per part would let a body made
-# of many tiny parts exhaust the process's file descriptors; spooling bounds
-# that at ``client_max_size // _FILE_SPOOL_MAX_SIZE`` descriptors per request.
-_FILE_SPOOL_MAX_SIZE: Final[int] = 1024**2
-
-
 @frozen_dataclass_decorator
 class FileField:
     name: str
     filename: str
-    file: IO[bytes]
+    file: io.BufferedReader
     content_type: str
     headers: HeadersDictProxy
 
@@ -494,26 +465,7 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
 
         E.g., ``/my%2Fpath%7Cwith%21some%25strange%24characters``
         """
-        path = self._message.path
-
-        # An absolute-form target carries a "scheme://authority" that must not
-        # leak into the path. Strip it, keeping the remainder byte-for-byte,
-        # exactly as an origin-form target. Authority-form is used only by
-        # CONNECT and is left unchanged.
-        # https://www.rfc-editor.org/info/rfc9112/#section-3.2.2-9
-        # https://www.rfc-editor.org/info/rfc9112/#name-authority-form
-        if self._message.url.absolute and self._method != "CONNECT":
-            # absolute-form always contains "://" (guaranteed by the parser).
-            scheme_sep = path.find("://")
-            assert scheme_sep != -1
-            cursor = scheme_sep + 3
-            rel = len(path)
-            for delimiter in "/?#":
-                found = path.find(delimiter, cursor)
-                if found != -1:
-                    rel = min(rel, found)
-            return path[rel:]
-        return path
+        return self._message.path
 
     @reify
     def query(self) -> MultiDictProxy[str]:
@@ -713,7 +665,7 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
         encoding = self.charset or "utf-8"
         try:
             return bytes_body.decode(encoding)
-        except (LookupError, UnicodeDecodeError):
+        except LookupError:
             raise HTTPUnsupportedMediaType()
 
     async def json(
@@ -769,13 +721,8 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
             multipart = await self.multipart()
             max_size = self._client_max_size
 
-            payload = self._payload
+            size = 0
             while (field := await multipart.next()) is not None:
-                # This check is needed for empty payloads, which still add
-                # overhead without entering the loop and the check below.
-                if 0 < max_size < payload.total_bytes:
-                    raise HTTPRequestEntityTooLarge(max_size)
-
                 field_ct = field.headers.get(hdrs.CONTENT_TYPE)
 
                 if isinstance(field, BodyPartReader):
@@ -787,35 +734,20 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
                     # present.
                     # https://tools.ietf.org/html/rfc7578#section-4.4
                     if field.filename:
-                        tmp = SpooledTemporaryFile(_FILE_SPOOL_MAX_SIZE)
-                        # rolled means the temp file now uses the disk, at
-                        # which point we want to run in the executor.
-                        rolled = False
+                        # store file in temp file
+                        tmp = await self._loop.run_in_executor(
+                            None, tempfile.TemporaryFile
+                        )
                         while chunk := await field.read_chunk(size=DEFAULT_CHUNK_SIZE):
-                            # Bounds one part, mid-read.
-                            if 0 < max_size < payload.total_bytes:
-                                if rolled:
-                                    await self._loop.run_in_executor(None, tmp.close)
-                                else:
-                                    tmp.close()
-                                raise HTTPRequestEntityTooLarge(max_size)
                             async for decoded_chunk in field.decode_iter(chunk):
-                                # Update before writing, so we know if next
-                                # write is going to hit the disk.
-                                rolled = rolled or (
-                                    tmp.tell() + len(decoded_chunk)
-                                    > _FILE_SPOOL_MAX_SIZE
+                                await self._loop.run_in_executor(
+                                    None, tmp.write, decoded_chunk
                                 )
-                                if rolled:
-                                    await self._loop.run_in_executor(
-                                        None, tmp.write, decoded_chunk
-                                    )
-                                else:
-                                    tmp.write(decoded_chunk)
-                        if rolled:
-                            await self._loop.run_in_executor(None, tmp.seek, 0)
-                        else:
-                            tmp.seek(0)
+                                size += len(decoded_chunk)
+                                if 0 < max_size < size:
+                                    await self._loop.run_in_executor(None, tmp.close)
+                                    raise HTTPRequestEntityTooLarge(max_size)
+                        await self._loop.run_in_executor(None, tmp.seek, 0)
 
                         if field_ct is None:
                             field_ct = "application/octet-stream"
@@ -823,7 +755,7 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
                         ff = FileField(
                             field.name,
                             field.filename,
-                            tmp,
+                            cast(io.BufferedReader, tmp),
                             field_ct,
                             field.headers,
                         )
@@ -832,7 +764,8 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
                         # deal with ordinary data
                         raw_data = bytearray()
                         while chunk := await field.read_chunk():
-                            if 0 < max_size < payload.total_bytes:
+                            size += len(chunk)
+                            if 0 < max_size < size:
                                 raise HTTPRequestEntityTooLarge(max_size)
                             raw_data.extend(chunk)
 
@@ -857,7 +790,7 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
                 bytes_query = data.rstrip()
                 try:
                     query = bytes_query.decode(charset)
-                except (LookupError, UnicodeDecodeError):
+                except LookupError:
                     raise HTTPUnsupportedMediaType()
                 out.extend(
                     parse_qsl(qs=query, keep_blank_values=True, encoding=charset)
@@ -896,7 +829,10 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
         if self._post is None or self.content_type != "multipart/form-data":
             return
 
-        # Release the temp files created within multipart request body.
+        # NOTE: Release file descriptors for the
+        # NOTE: `tempfile.Temporaryfile`-created `_io.BufferedRandom`
+        # NOTE: instances of files sent within multipart request body
+        # NOTE: via HTTP POST request.
         for file_name, file_field_object in self._post.items():
             if isinstance(file_field_object, FileField):
                 file_field_object.file.close()

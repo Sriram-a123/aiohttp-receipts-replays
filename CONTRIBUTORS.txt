@@ -55,8 +55,6 @@ Anton Zhdan-Pushkin
 Arcadiy Ivanov
 Arie Bovenberg
 Arseny Timoniq
-Arsh Smith
-Arshiya Tabasum
 Artem Yushkovskiy
 Arthur Darcet
 Ashutosh Kumar Singh
@@ -125,7 +123,6 @@ Dmitry Trofimov
 Dmytro Bohomiakov
 Dmytro Kuznetsov
 Dustin J. Mitchell
-dxbjavid
 Earle Lowe
 Eduard Iskandarov
 Eli Ribble
@@ -198,7 +195,6 @@ Jan Buchar
 Jan Gosmann
 Jarno Elonen
 Jashandeep Sohi
-Javid Khan
 Javier Torres
 Jean-Baptiste Estival
 Jens Steinhauser
@@ -253,7 +249,6 @@ Lubomir Gelo
 Ludovic Gasc
 Luis Pedrosa
 Lukasz Marcin Dobrzanski
-Lukshya Supyal
 Lénárd Szolnoki
 Makc Belousow
 Manuel Miranda
@@ -374,7 +369,6 @@ Sunit Deshpande
 Sviatoslav Bulbakha
 Sviatoslav Sydorenko
 Taha Jahangir
-Taras Kozlov
 Taras Voinarovskyi
 Terence Honles
 Thanos Lefteris

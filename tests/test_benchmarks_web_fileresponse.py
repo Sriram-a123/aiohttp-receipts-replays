@@ -4,7 +4,6 @@ import asyncio
 import os
 import pathlib
 import ssl
-import sys
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -45,6 +44,7 @@ def aiohttp_client_sync(
         client = aiohttp_client_cls(server, **kwargs)
 
         await server.start_server(ssl=server_ssl_context)
+        await client.start_server()
         clients.append(client)
         return client
 
@@ -104,19 +104,10 @@ def test_simple_web_file_response(
     benchmark: BenchmarkFixture,
     conn_type: ConnectionType,
     benchmark_file: BenchmarkFile,
-    pytestconfig: pytest.Config,
 ) -> None:
-    """Benchmark creating 100 simple web.FileResponse."""
-    server_ssl_context = conn_type.s_kwargs.get("ssl")
-    if server_ssl_context is not None:
-        if sys.version_info >= (3, 12):
-            server_ssl_context.options |= ssl.OP_ENABLE_KTLS
-
-    server_transport: asyncio.Transport | None = None
+    """Benchmark simple web.FileResponse."""
 
     async def handler(request: web.Request) -> web.FileResponse:
-        nonlocal server_transport
-        server_transport = request.transport
         return web.FileResponse(path=benchmark_file.path)
 
     app = web.Application()
@@ -124,7 +115,7 @@ def test_simple_web_file_response(
 
     async def run_file_response_benchmark() -> None:
         client = await aiohttp_client_sync(app, server_kwargs=conn_type.s_kwargs)
-        for request_number in range(benchmark_file.response_count):
+        for _ in range(benchmark_file.response_count):
             response = await client.get("/", **conn_type.c_kwargs)
             # Consume response.
             # Large responses may leave transport unclosed on at least python 3.10.

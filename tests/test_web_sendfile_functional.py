@@ -31,11 +31,6 @@ try:
 except ImportError:
     ssl = None  # type: ignore[assignment]
 
-try:
-    import aiofastnet
-except ImportError:
-    aiofastnet = None  # type: ignore[assignment]
-
 
 class _Sender(Protocol):
     def __call__(
@@ -78,32 +73,21 @@ async def sender(request: SubRequest) -> AsyncIterator[_Sender]:
     sendfile_mock = None
 
     def maker(path: PathLike, chunk_size: int = 256 * 1024) -> web.FileResponse:
-        if request.param == "no_sendfile":
-            if aiofastnet is None:
-                assert asyncio.get_running_loop().sendfile is sendfile_mock  # type: ignore[unreachable, unused-ignore]
-            else:
-                assert aiofastnet.sendfile is sendfile_mock  # type: ignore[unreachable, unused-ignore]
-        return web.FileResponse(path, chunk_size=chunk_size)
+        ret = web.FileResponse(path, chunk_size=chunk_size)
+        rloop = asyncio.get_running_loop()
+        is_patched = rloop.sendfile is sendfile_mock
+        assert is_patched if request.param == "no_sendfile" else not is_patched
+        return ret
 
     if request.param == "no_sendfile":
-        if aiofastnet is None:
-            with mock.patch.object(  # type: ignore[unreachable, unused-ignore]
-                asyncio.get_running_loop(),
-                "sendfile",
-                autospec=True,
-                spec_set=True,
-                side_effect=NotImplementedError,
-            ) as sendfile_mock:
-                yield maker
-        else:
-            with mock.patch.object(  # type: ignore[unreachable, unused-ignore]
-                aiofastnet,
-                "sendfile",
-                autospec=True,
-                spec_set=True,
-                side_effect=NotImplementedError,
-            ) as sendfile_mock:
-                yield maker
+        with mock.patch.object(
+            asyncio.get_running_loop(),
+            "sendfile",
+            autospec=True,
+            spec_set=True,
+            side_effect=NotImplementedError,
+        ) as sendfile_mock:
+            yield maker
     else:
         yield maker
 

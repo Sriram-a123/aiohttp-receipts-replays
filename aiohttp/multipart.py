@@ -1,6 +1,5 @@
 import base64
 import binascii
-import builtins
 import json
 import re
 import sys
@@ -150,11 +149,8 @@ def parse_content_disposition(
                 continue
 
             try:
-                value = unquote(value, encoding, "strict").lstrip("\\/")
-            except (builtins.LookupError, UnicodeDecodeError):
-                # The charset is attacker-controlled here; an unknown name
-                # raises the builtin LookupError (the bare name is shadowed in
-                # this module by payload.LookupError).
+                value = unquote(value, encoding, "strict")
+            except UnicodeDecodeError:  # pragma: nocover
                 warnings.warn(BadContentDispositionParam(item))
                 continue
 
@@ -213,15 +209,8 @@ def content_disposition_filename(
         if "'" in value:
             encoding, _, value = value.split("'", 2)
             encoding = encoding or "utf-8"
-            try:
-                return unquote(value, encoding, "strict").lstrip("\\/")
-            except (builtins.LookupError, UnicodeDecodeError):
-                # Both the charset name and the octets are attacker-controlled
-                # here; an unknown encoding raises the builtin LookupError
-                # (shadowed in this module by payload.LookupError) and
-                # undecodable bytes raise UnicodeDecodeError.
-                return None
-        return value.lstrip("\\/")
+            return unquote(value, encoding, "strict")
+        return value
 
 
 class MultipartResponseWrapper:
@@ -663,10 +652,6 @@ class BodyPartReaderPayload(Payload):
 
     async def write(self, writer: AbstractStreamWriter) -> None:
         field = self._value
-        # Reading the part drains the underlying stream irreversibly, so mark the
-        # payload consumed up front: even an interrupted write leaves nothing that
-        # a retry or redirect could replay.
-        self._consumed = True
         while chunk := await field.read_chunk(size=DEFAULT_CHUNK_SIZE):
             async for d in field.decode_iter(chunk):
                 await writer.write(d)
@@ -947,11 +932,6 @@ class MultipartWriter(Payload):
         exc_tb: TracebackType | None,
     ) -> None:
         pass
-
-    @property
-    def consumed(self) -> bool:
-        """Whether the writer or any of its parts can no longer be replayed."""
-        return self._consumed or any(part.consumed for part, _, _ in self._parts)
 
     def __iter__(self) -> Iterator[_Part]:
         return iter(self._parts)
