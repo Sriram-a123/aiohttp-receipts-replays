@@ -15,8 +15,8 @@ permissions:
   contents: read
 
 env:
-  RECEIPTS_SOURCE: git+https://github.com/Sriram-a123/receipts@f5393e15666531726d985833ef77f05d0499cc6c
-  RECEIPTS_COMMIT: f5393e15666531726d985833ef77f05d0499cc6c # the same commit as RECEIPTS_SOURCE
+  RECEIPTS_SOURCE: git+https://github.com/Sriram-a123/receipts@2df7c18c9005054f4d67db4f5915541e0e796434
+  RECEIPTS_COMMIT: 2df7c18c9005054f4d67db4f5915541e0e796434 # the same commit as RECEIPTS_SOURCE
 
 jobs:
   planted:

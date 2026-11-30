@@ -2,11 +2,12 @@
 
 import asyncio
 import sys
+from asyncio.base_events import BaseEventLoop
 from collections.abc import Callable
 from types import TracebackType
-from typing import Any, Final, Generic, Literal, overload
+from typing import Any, Final, Generic, Literal, Self, overload
 
-from ._websocket.reader import WebSocketDataQueue
+from ._websocket.reader import WebSocketDataQueue, WebSocketReader
 from .client_exceptions import ClientError, ServerTimeoutError, WSMessageTypeError
 from .client_reqrep import ClientResponse
 from .helpers import calculate_timeout_when, frozen_dataclass_decorator, set_result
@@ -33,13 +34,6 @@ if sys.version_info >= (3, 13):
     from typing import TypeVar
 else:
     from typing_extensions import TypeVar
-
-if sys.version_info >= (3, 11):
-    import asyncio as async_timeout
-    from typing import Self
-else:
-    import async_timeout
-    from typing_extensions import Self
 
 # TypeVar for whether text messages are decoded to str (True) or kept as bytes (False)
 # Covariant because it only affects return types, not input types
@@ -78,6 +72,10 @@ class ClientWebSocketResponse(Generic[_DecodeText]):
 
         self._writer = writer
         self._reader = reader
+        # Set by ClientSession._ws_connect; owns the parser so a stalled
+        # reader parked on the queue by weakref stays alive while this
+        # response can still be drained.
+        self._parser: WebSocketReader | None = None
         self._protocol = protocol
         self._closed = False
         self._closing = False
@@ -185,13 +183,17 @@ class ClientWebSocketResponse(Generic[_DecodeText]):
         self._pong_response_cb = loop.call_at(when, self._pong_not_received)
 
         coro = self._writer.send_frame(b"", WSMsgType.PING)
-        if sys.version_info >= (3, 12):
-            # Optimization for Python 3.12, try to send the ping
-            # immediately to avoid having to schedule
+        if sys.version_info >= (3, 14):
+            # Try to send the ping immediately to avoid having to schedule
             # the task on the event loop.
+            if isinstance(loop, BaseEventLoop):
+                ping_task = asyncio.create_task(coro, eager_start=True)
+            else:
+                ping_task = asyncio.Task(coro, loop=loop, eager_start=True)
+        elif sys.version_info >= (3, 12):
             ping_task = asyncio.Task(coro, loop=loop, eager_start=True)
         else:
-            ping_task = loop.create_task(coro)
+            ping_task = asyncio.create_task(coro)
 
         if not ping_task.done():
             self._ping_task = ping_task
@@ -215,6 +217,8 @@ class ClientWebSocketResponse(Generic[_DecodeText]):
         if self._closed:
             return
         self._set_closed()
+        # close() is never reached after this; release the parser here.
+        self._parser = None
         self._close_code = WSCloseCode.ABNORMAL_CLOSURE
         self._exception = exc
         self._response.close()
@@ -332,25 +336,8 @@ class ClientWebSocketResponse(Generic[_DecodeText]):
 
         self._set_closed()
         try:
-            await self._writer.close(code, message)
-        except asyncio.CancelledError:
-            self._close_code = WSCloseCode.ABNORMAL_CLOSURE
-            self._response.close()
-            raise
-        except Exception as exc:
-            self._close_code = WSCloseCode.ABNORMAL_CLOSURE
-            self._exception = exc
-            self._response.close()
-            return True
-
-        if self._close_code:
-            self._response.close()
-            return True
-
-        while True:
             try:
-                async with async_timeout.timeout(self._timeout.ws_close):
-                    msg = await self._reader.read()
+                await self._writer.close(code, message)
             except asyncio.CancelledError:
                 self._close_code = WSCloseCode.ABNORMAL_CLOSURE
                 self._response.close()
@@ -361,10 +348,32 @@ class ClientWebSocketResponse(Generic[_DecodeText]):
                 self._response.close()
                 return True
 
-            if msg.type is WSMsgType.CLOSE:
-                self._close_code = msg.data
+            if self._close_code:
                 self._response.close()
                 return True
+
+            while True:
+                try:
+                    async with asyncio.timeout(self._timeout.ws_close):
+                        msg = await self._reader.read()
+                except asyncio.CancelledError:
+                    self._close_code = WSCloseCode.ABNORMAL_CLOSURE
+                    self._response.close()
+                    raise
+                except Exception as exc:
+                    self._close_code = WSCloseCode.ABNORMAL_CLOSURE
+                    self._exception = exc
+                    self._response.close()
+                    return True
+
+                if msg.type is WSMsgType.CLOSE:
+                    self._close_code = msg.data
+                    self._response.close()
+                    return True
+        finally:
+            # Once closed the response can no longer be drained; release the
+            # parser and the stash it retains.
+            self._parser = None
 
     @overload
     async def receive(
@@ -404,7 +413,7 @@ class ClientWebSocketResponse(Generic[_DecodeText]):
                         # Timeout() object can take almost 50% of the
                         # run time in this loop so we avoid it if
                         # there is no read timeout.
-                        async with async_timeout.timeout(receive_timeout):
+                        async with asyncio.timeout(receive_timeout):
                             msg = await self._reader.read()
                     else:
                         msg = await self._reader.read()
@@ -412,7 +421,7 @@ class ClientWebSocketResponse(Generic[_DecodeText]):
                     self._waiting = False
                     if self._close_wait:
                         set_result(self._close_wait, None)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
+            except (asyncio.CancelledError, TimeoutError):
                 self._close_code = WSCloseCode.ABNORMAL_CLOSURE
                 raise
             except EofStream:
@@ -420,7 +429,10 @@ class ClientWebSocketResponse(Generic[_DecodeText]):
                 await self.close()
                 return WS_CLOSED_MESSAGE
             except ClientError:
-                # Likely ServerDisconnectedError when connection is lost
+                # Likely ServerDisconnectedError when connection is lost.
+                # close() is not called on this path, so release the parser
+                # and the stash it retains here.
+                self._parser = None
                 self._set_closed()
                 self._close_code = WSCloseCode.ABNORMAL_CLOSURE
                 return WS_CLOSED_MESSAGE
