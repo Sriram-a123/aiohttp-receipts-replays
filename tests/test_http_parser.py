@@ -3116,6 +3116,25 @@ class TestDeflateBuffer:
 
         assert buf.at_eof()
 
+    async def test_empty_first_chunk_deflate(self, protocol: BaseProtocol) -> None:
+        """An empty first chunk must not raise IndexError nor pick a decoder."""
+        buf = aiohttp.StreamReader(
+            protocol, DEFAULT_CHUNK_SIZE, loop=asyncio.get_running_loop()
+        )
+        dbuf = DeflateBuffer(buf, "deflate")
+
+        assert not dbuf.feed_data(b"")
+        assert not dbuf._started_decoding
+
+        # Raw deflate (no zlib header) arrives afterwards and is still handled.
+        comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        raw = comp.compress(b"payload") + comp.flush()
+        while dbuf.feed_data(raw):
+            raw = b""
+        dbuf.feed_eof()
+
+        assert b"".join(buf._buffer) == b"payload"
+
     @pytest.mark.skipif(platform.python_implementation() == "PyPy", reason="Broken")
     @pytest.mark.parametrize(
         "chunk_size",
