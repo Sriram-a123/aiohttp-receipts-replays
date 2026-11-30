@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import gzip
 import io
 import json
@@ -438,6 +439,29 @@ class TestPartReader:
                 async for decoded_chunk in obj.decode_iter(chunk):
                     result += decoded_chunk
         assert b"Time to Relax!" == result
+
+    @pytest.mark.parametrize("size", [1, 2, 3, 4, 5, 6, 7, 11, 100])
+    async def test_read_chunk_base64_aligned_to_quartets(self, size: int) -> None:
+        h = HeadersDictProxy(CIMultiDict({CONTENT_TRANSFER_ENCODING: "base64"}))
+        payload = bytes(range(256)) * 3
+        encoded = base64.b64encode(payload)
+        wrapped = b"\r\n".join(encoded[i : i + 76] for i in range(0, len(encoded), 76))
+        with Stream(wrapped + b"\r\n--:--") as stream:
+            obj = aiohttp.BodyPartReader(BOUNDARY, h, stream)
+            result = b""
+            while not obj.at_eof():
+                chunk = await obj.read_chunk(size=size)
+                result += obj.decode(chunk)
+        assert result == payload
+
+    async def test_read_base64_multiline_decode(self) -> None:
+        h = HeadersDictProxy(CIMultiDict({CONTENT_TRANSFER_ENCODING: "base64"}))
+        payload = b"x" * 1000
+        encoded = base64.b64encode(payload)
+        wrapped = b"\r\n".join(encoded[i : i + 76] for i in range(0, len(encoded), 76))
+        with Stream(wrapped + b"\r\n--:--") as stream:
+            obj = aiohttp.BodyPartReader(BOUNDARY, h, stream)
+            assert await obj.read(decode=True) == payload
 
     async def test_decode_with_content_encoding_deflate(self) -> None:
         h = HeadersDictProxy(CIMultiDict({CONTENT_ENCODING: "deflate"}))
