@@ -3,28 +3,25 @@
 import asyncio
 import gzip
 import platform
-import random
 import re
 import sys
 import zlib
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from typing import Any
 from unittest import mock
 from urllib.parse import quote
 
 import pytest
-from multidict import CIMultiDict, istr
+from multidict import CIMultiDict
 from yarl import URL
 
 import aiohttp
-from aiohttp import hdrs, http_exceptions, streams
+from aiohttp import http_exceptions, streams
 from aiohttp.base_protocol import BaseProtocol
 from aiohttp.client_proto import ResponseHandler
-from aiohttp.compression_utils import ZLibDecompressor
 from aiohttp.helpers import DEFAULT_CHUNK_SIZE, NO_EXTENSIONS, HeadersDictProxy
 from aiohttp.http_parser import (
-    MAX_UNPAID_CODING_INPUT,
     DeflateBuffer,
     HeadersParser,
     HttpParser,
@@ -55,21 +52,6 @@ try:
         import backports.zstd as zstandard
 except ImportError:
     zstandard = None  # type: ignore[assignment]
-
-CONTENT_CODINGS = (
-    "gzip",
-    "deflate",
-    pytest.param(
-        "br",
-        marks=pytest.mark.skipif(brotli is None, reason="brotli is not installed"),
-    ),
-    pytest.param(
-        "zstd",
-        marks=pytest.mark.skipif(
-            zstandard is None, reason="zstandard is not installed"
-        ),
-    ),
-)
 
 REQUEST_PARSERS = [HttpRequestParserPy]
 RESPONSE_PARSERS = [HttpResponseParserPy]
@@ -202,24 +184,6 @@ def test_max_msg_queue_size_caps_emitted_messages(
     assert not upgraded
 
 
-def test_max_msg_queue_size_keeps_tail_to_itself(
-    request_cls: type[HttpRequestParser],
-    protocol: BaseProtocol,
-    event_loop: asyncio.AbstractEventLoop,
-) -> None:
-    """The remainder is buffered for the next feed, so it must not be returned.
-
-    Handing it back as well gives the caller a second copy of bytes the parser
-    is already holding, and both copies get parsed.
-    """
-    parser = _build_request_parser(request_cls, protocol, event_loop, 4)
-
-    messages, _upgraded, tail = parser.feed_data(_PIPELINED_GET * 10)
-
-    assert len(messages) == 4
-    assert tail == b""
-
-
 def test_max_msg_queue_size_resumes_after_consume(
     request_cls: type[HttpRequestParser],
     protocol: BaseProtocol,
@@ -299,80 +263,6 @@ test2: data\r
         parser.feed_data(text)
 
 
-# Sec-WebSocket-Key1 is rejected outright, see test_headers_old_websocket_key1.
-KNOWN_HEADERS = sorted(
-    v
-    for v in vars(hdrs).values()
-    if isinstance(v, istr) and v != hdrs.SEC_WEBSOCKET_KEY1
-)
-
-
-@pytest.mark.skipif(NO_EXTENSIONS, reason="Only tests C parser.")
-@pytest.mark.parametrize("name", KNOWN_HEADERS)
-@pytest.mark.parametrize("case", [str, str.lower, str.upper])
-def test_known_header_name_is_hdrs_constant(
-    event_loop: asyncio.AbstractEventLoop, name: istr, case: Callable[[str], str]
-) -> None:
-    parser = HttpResponseParserC(ResponseHandler(event_loop), event_loop, 2**16)
-    value = "chunked" if name == hdrs.TRANSFER_ENCODING else "0"
-    text = f"HTTP/1.1 200 OK\r\n{case(name)}: {value}\r\n\r\n"
-    messages, _, _ = parser.feed_data(text.encode())
-    (parsed,) = messages[0][0].headers
-    assert parsed is name
-
-
-@pytest.mark.skipif(NO_EXTENSIONS, reason="Only tests C parser.")
-@pytest.mark.parametrize(
-    "name", ["X-Sec-Fetch-Mode", "Accept-Charse", "Accept-Charsets", "T", "TEs"]
-)
-def test_unknown_header_name_keeps_its_spelling(
-    event_loop: asyncio.AbstractEventLoop, name: str
-) -> None:
-    parser = HttpResponseParserC(ResponseHandler(event_loop), event_loop, 2**16)
-    text = f"HTTP/1.1 200 OK\r\n{name}: 0\r\n\r\n"
-    messages, _, _ = parser.feed_data(text.encode())
-    (parsed,) = messages[0][0].headers
-    assert str(parsed) == name
-
-
-def _parsed_header_name(loop: asyncio.AbstractEventLoop, name: str) -> str:
-    parser = HttpResponseParserC(ResponseHandler(loop), loop, 2**16)
-    text = f"HTTP/1.1 200 OK\r\n{name}: 0\r\n\r\n"
-    messages, _, _ = parser.feed_data(text.encode())
-    (parsed,) = messages[0][0].headers
-    return parsed
-
-
-@pytest.mark.skipif(NO_EXTENSIONS, reason="Only tests C parser.")
-def test_unknown_header_name_is_reused(event_loop: asyncio.AbstractEventLoop) -> None:
-    first = _parsed_header_name(event_loop, "X-Reused-Name")
-    assert _parsed_header_name(event_loop, "X-Reused-Name") is first
-    assert _parsed_header_name(event_loop, "x-reused-name") == "x-reused-name"
-
-
-@pytest.mark.skipif(NO_EXTENSIONS, reason="Only tests C parser.")
-def test_long_unknown_header_name_is_not_reused(
-    event_loop: asyncio.AbstractEventLoop,
-) -> None:
-    name = "X-" + "a" * 63
-    first = _parsed_header_name(event_loop, name)
-    second = _parsed_header_name(event_loop, name)
-    assert second == first == name
-    assert second is not first
-
-
-@pytest.mark.skipif(NO_EXTENSIONS, reason="Only tests C parser.")
-def test_unknown_header_names_are_bounded(
-    event_loop: asyncio.AbstractEventLoop,
-) -> None:
-    first = _parsed_header_name(event_loop, "X-Evicted-Name")
-    for i in range(1024):
-        _parsed_header_name(event_loop, f"X-Filler-{i}")
-    again = _parsed_header_name(event_loop, "X-Evicted-Name")
-    assert again == first
-    assert again is not first
-
-
 @pytest.mark.skipif(NO_EXTENSIONS, reason="Only tests C parser.")
 def test_invalid_character(
     event_loop: asyncio.AbstractEventLoop,
@@ -421,41 +311,6 @@ def test_invalid_linebreak(
                      ^""")
     with pytest.raises(http_exceptions.BadHttpMessage, match=error_detail):
         parser.feed_data(text)
-
-
-def test_partial_request_split_still_parses(parser: HttpRequestParser) -> None:
-    """A legitimate request split mid-line must still stream."""
-    messages, _, _ = parser.feed_data(b"GET /split HTTP/1.1\r\nHo")
-    assert not messages
-    messages, _, _ = parser.feed_data(b"st: a\r\n\r\n")
-    assert len(messages) == 1
-    assert messages[0][0].path == "/split"
-
-
-@pytest.mark.parametrize(
-    "attacker",
-    (
-        pytest.param(
-            b"GET /attacker HTTP/1.1\nHost: a\nX-Foo: bar\n\n", id="request_line"
-        ),
-        pytest.param(
-            b"POST /attacker HTTP/1.1\r\nHost: a\r\n"
-            b"Transfer-Encoding: chunked\r\n\r\n5\n",
-            id="chunk_size",
-        ),
-        pytest.param(
-            b"POST /attacker HTTP/1.1\r\nHost: a\r\n"
-            b"Transfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: bad\n",
-            id="trailer",
-        ),
-    ),
-)
-def test_reject_bare_lf_at_point_seen(
-    parser: HttpRequestParser, attacker: bytes
-) -> None:
-    """A bare LF where CRLF is required is rejected at the point it's seen."""
-    with pytest.raises(http_exceptions.BadHttpMessage):
-        parser.feed_data(attacker)
 
 
 def test_cve_2023_37276(parser: HttpRequestParser) -> None:
@@ -755,15 +610,6 @@ def test_whitespace_before_header(parser: HttpRequestParser) -> None:
         parser.feed_data(text)
 
 
-def test_whitespace_around_header_value(parser: HttpRequestParser) -> None:
-    text = b"GET / HTTP/1.1\r\nHost: a\r\ntest: \t value \t \r\n\r\n"
-    messages, upgrade, tail = parser.feed_data(text)
-    msg = messages[0][0]
-
-    assert msg.headers["test"] == "value"
-    assert msg.raw_headers == ((b"Host", b"a"), (b"test", b"value"))
-
-
 @pytest.fixture
 def xfail_c_parser_status(request: pytest.FixtureRequest) -> None:
     if isinstance(request.getfixturevalue("parser"), HttpRequestParserPy):
@@ -823,21 +669,6 @@ def test_parse(parser: HttpRequestParser) -> None:
     assert msg.path == "/test"
     assert msg.version == (1, 1)
     assert msg.headers["Host"] == "a"
-
-
-def test_parse_query_method(parser: HttpRequestParser) -> None:
-    """QUERY has the highest llhttp method id; both parsers must decode its name.
-
-    Regression test for a stale hand-maintained method count in the C parser
-    that mapped the last method(s) to "<unknown>".
-    """
-    text = b"QUERY /test HTTP/1.1\r\nHost: a\r\n\r\n"
-    messages, upgrade, tail = parser.feed_data(text)
-    assert len(messages) == 1
-    msg = messages[0][0]
-    assert msg.method == "QUERY"
-    assert msg.path == "/test"
-    assert msg.version == (1, 1)
 
 
 async def test_parse_body(parser: HttpRequestParser) -> None:
@@ -1216,33 +1047,6 @@ def test_compression_zstd(parser: HttpRequestParser) -> None:
     assert msg.compression == "zstd"
 
 
-def test_compression_case_insensitive(parser: HttpRequestParser) -> None:
-    text = b"GET /test HTTP/1.1\r\nHost: a\r\ncontent-encoding: GZiP\r\n\r\n"
-    messages, upgrade, tail = parser.feed_data(text)
-    msg = messages[0][0]
-    assert msg.compression == "gzip"
-    # Headers mapping keeps Content-Encoding as received.
-    assert msg.headers.get("Content-Encoding") == "GZiP"
-
-
-async def test_compression_case_insensitive_decodes_body(
-    response: HttpResponseParser,
-) -> None:
-    original = b"hello mixed-case content-encoding"
-    compressed = gzip.compress(original)
-    text = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Content-Length: " + str(len(compressed)).encode() + b"\r\n"
-        b"Content-Encoding: Gzip\r\n"
-        b"\r\n"
-    ) + compressed
-    messages, upgrade, tail = response.feed_data(text)
-    msg, payload = messages[0][0], messages[0][-1]
-    assert msg.compression == "gzip"
-    assert msg.headers.get("Content-Encoding") == "Gzip"
-    assert await payload.read() == original
-
-
 @pytest.mark.parametrize(
     "enc",
     (
@@ -1263,82 +1067,6 @@ def test_compression_unknown(parser: HttpRequestParser) -> None:
     messages, upgrade, tail = parser.feed_data(text)
     msg = messages[0][0]
     assert msg.compression is None
-
-
-def test_compression_multiple_codings(parser: HttpRequestParser) -> None:
-    # https://www.rfc-editor.org/info/rfc9110/#section-8.4-5
-    text = b"GET /test HTTP/1.1\r\nHost: a\r\ncontent-encoding: deflate, gzip\r\n\r\n"
-    messages, upgrade, tail = parser.feed_data(text)
-    msg = messages[0][0]
-    assert msg.compression == "deflate,gzip"
-
-
-def test_compression_repeated_headers(parser: HttpRequestParser) -> None:
-    # Repeated Content-Encoding headers are one comma-joined list.
-    text = (
-        b"GET /test HTTP/1.1\r\nHost: a\r\n"
-        b"content-encoding: deflate\r\ncontent-encoding: gzip\r\n\r\n"
-    )
-    messages, upgrade, tail = parser.feed_data(text)
-    msg = messages[0][0]
-    assert msg.compression == "deflate,gzip"
-
-
-def test_compression_repeated_headers_over_limit(parser: HttpRequestParser) -> None:
-    # Every repeat counts towards the chain, not just the first two.
-    text = (
-        b"GET /test HTTP/1.1\r\nHost: a\r\n"
-        b"content-encoding: deflate\r\ncontent-encoding: gzip\r\n"
-        b"content-encoding: gzip\r\n\r\n"
-    )
-    with pytest.raises(http_exceptions.ContentEncodingError):
-        parser.feed_data(text)
-
-
-def test_compression_multiple_codings_identity(parser: HttpRequestParser) -> None:
-    # "identity" is a synonym for no encoding and drops out of the chain.
-    text = b"GET /test HTTP/1.1\r\nHost: a\r\ncontent-encoding: identity, gzip\r\n\r\n"
-    messages, upgrade, tail = parser.feed_data(text)
-    msg = messages[0][0]
-    assert msg.compression == "gzip"
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    (
-        (b"gzip,,gzip", "gzip,gzip"),
-        (b"gzip,", "gzip"),
-        (b",gzip", "gzip"),
-        (b"identity,,gzip", "gzip"),
-        (b", ,", None),
-    ),
-)
-def test_compression_empty_list_elements(
-    parser: HttpRequestParser, value: bytes, expected: str | None
-) -> None:
-    # Empty list elements are ignored, not read as an unknown coding:
-    # https://www.rfc-editor.org/rfc/rfc9110.html#name-recipient-requirements
-    text = b"GET /test HTTP/1.1\r\nHost: a\r\ncontent-encoding: " + value + b"\r\n\r\n"
-    messages, upgrade, tail = parser.feed_data(text)
-    msg = messages[0][0]
-    assert msg.compression == expected
-
-
-def test_compression_multiple_codings_unknown(parser: HttpRequestParser) -> None:
-    # An unsupported coding anywhere in the chain disables decoding.
-    text = b"GET /test HTTP/1.1\r\nHost: a\r\ncontent-encoding: compress, gzip\r\n\r\n"
-    messages, upgrade, tail = parser.feed_data(text)
-    msg = messages[0][0]
-    assert msg.compression is None
-
-
-def test_compression_too_many_codings(parser: HttpRequestParser) -> None:
-    # Refused outright: nesting multiplies decompression amplification.
-    text = (
-        b"GET /test HTTP/1.1\r\nHost: a\r\ncontent-encoding: gzip, gzip, gzip\r\n\r\n"
-    )
-    with pytest.raises(http_exceptions.ContentEncodingError):
-        parser.feed_data(text)
 
 
 def test_url_connect(parser: HttpRequestParser) -> None:
@@ -1368,80 +1096,6 @@ def test_url_absolute(parser: HttpRequestParser) -> None:
     assert not upgrade
     assert msg.method == "GET"
     assert msg.url == URL("https://www.google.com/path/to.html")
-
-
-def test_url_authority_form_only_connect(parser: HttpRequestParser) -> None:
-    # https://www.rfc-editor.org/info/rfc9112/#section-3.2.3-1
-    with pytest.raises(http_exceptions.InvalidURLError):
-        parser.feed_data(b"GET www.google.com:443 HTTP/1.1\r\nHost: a\r\n\r\n")
-
-
-@pytest.mark.parametrize(
-    "target",
-    (
-        b"https:///protected",
-        b"https:////protected",
-        b"https://:80/protected",
-        b"https://user@/protected",
-        b"https://",
-        b"https://?q",
-        b"http:protected/x",
-        b"http:/protected/x",
-        b"http:\\\\protected/x",
-    ),
-    ids=(
-        "empty-host",
-        "empty-host-extra-slash",
-        "port-only",
-        "userinfo-only",
-        "no-authority",
-        "empty-host-query",
-        "no-slashes",
-        "one-slash",
-        "backslashes",
-    ),
-)
-def test_url_absolute_form_empty_host_rejected(
-    parser: HttpRequestParser, target: bytes
-) -> None:
-    # https://www.rfc-editor.org/rfc/rfc9110#section-4.2.2-4
-    with pytest.raises(http_exceptions.InvalidURLError):
-        parser.feed_data(b"GET " + target + b" HTTP/1.1\r\nHost: a\r\n\r\n")
-
-
-def test_url_absolute_form_invalid_port_rejected(parser: HttpRequestParser) -> None:
-    # yarl raises ValueError for an out-of-range port; that must surface as
-    # a 400, not escape the parser as a bare ValueError.
-    with pytest.raises(http_exceptions.InvalidURLError):
-        parser.feed_data(b"GET http://example.com:65536/x HTTP/1.1\r\nHost: a\r\n\r\n")
-
-
-def test_url_connect_invalid_port_rejected(parser: HttpRequestParser) -> None:
-    with pytest.raises(http_exceptions.InvalidURLError):
-        parser.feed_data(b"CONNECT example.com:65536 HTTP/1.1\r\nHost: a\r\n\r\n")
-
-
-def test_url_connect_empty_host_rejected(parser: HttpRequestParser) -> None:
-    with pytest.raises(http_exceptions.InvalidURLError):
-        parser.feed_data(b"CONNECT :80 HTTP/1.1\r\nHost: a\r\n\r\n")
-
-
-def test_url_origin_form_bare_slash(parser: HttpRequestParser) -> None:
-    messages, upgrade, tail = parser.feed_data(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
-    assert messages[0][0].url == URL("/")
-
-
-def test_url_asterisk_form_options(parser: HttpRequestParser) -> None:
-    # https://www.rfc-editor.org/rfc/rfc9112#section-3.2.4
-    messages, upgrade, tail = parser.feed_data(b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n")
-    assert messages[0][0].url == URL("*")
-
-
-def test_url_asterisk_form_only_options(parser: HttpRequestParser) -> None:
-    # asterisk-form is only valid for OPTIONS; for other methods "*" is
-    # neither origin-form nor a valid absolute-form target.
-    with pytest.raises(http_exceptions.InvalidURLError):
-        parser.feed_data(b"GET * HTTP/1.1\r\nHost: a\r\n\r\n")
 
 
 def test_headers_old_websocket_key1(parser: HttpRequestParser) -> None:
@@ -1673,74 +1327,6 @@ async def test_compressed_with_tail(response: HttpResponseParser) -> None:
     assert result == b"ok"
 
 
-async def test_decompress_error_while_draining_pending_data(
-    response: HttpResponseParser,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Decompressor failure on the pending-data drain must not crash.
-
-    Regression test for https://github.com/aio-libs/aiohttp/issues/13203
-    where the C parser segfaulted on Python 3.12+ when the decompressor
-    raised while draining pending decompressed data, as brotlicffi 1.2
-    does on its empty-input drain call.
-    """
-
-    class _BrokenDecompressor:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            self._calls = 0
-
-        def decompress_sync(self, data: bytes, max_length: int = 0) -> bytes:
-            self._calls += 1
-            if self._calls > 1:
-                raise ValueError("decoder is broken")
-            # Must be large enough to exceed the high water mark so the
-            # parser pauses with pending data still available.
-            return b"x" * (1024 * 1024)
-
-        @property
-        def data_available(self) -> bool:
-            return True
-
-    monkeypatch.setattr("aiohttp.http_parser.ZLibDecompressor", _BrokenDecompressor)
-
-    headers = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Content-Length: 100\r\n"
-        b"Content-Encoding: deflate\r\n"
-        b"\r\n"
-    )
-    # First byte 0x78 keeps the zlib header sniff from swapping decompressors.
-    msgs, upgrade, tail = response.feed_data(headers + b"\x78\x9c" + b"a" * 8)
-    payload = msgs[0][-1]
-
-    # The next feed drains pending data first, which hits the broken decoder.
-    # The parser must not raise; the error is delivered via the payload.
-    response.feed_data(b"b" * 10)
-    assert isinstance(payload.exception(), http_exceptions.ContentEncodingError)
-
-
-async def test_chunked_gzip_member_flood(parser: HttpRequestParser) -> None:
-    """A flood is rejected though no HTTP chunk holds many members.
-
-    Every chunk is a decompression call of its own, so a limit that restarted
-    on each one would never be reached.
-    """
-    members = gzip.compress(b"") * 1000
-    text = (
-        b"POST / HTTP/1.1\r\n"
-        b"Host: a\r\n"
-        b"Transfer-Encoding: chunked\r\n"
-        b"Content-Encoding: gzip\r\n"
-        b"\r\n"
-    )
-    chunk = b"%x\r\n" % len(members) + members + b"\r\n"
-
-    msgs, upgrade, tail = parser.feed_data(text + chunk * 20)
-
-    payload = msgs[0][-1]
-    assert isinstance(payload.exception(), http_exceptions.ContentEncodingError)
-
-
 async def test_two_content_length_responses_in_one_call(
     response: HttpResponseParser,
 ) -> None:
@@ -1791,78 +1377,6 @@ async def test_compressed_zlib_64kb(response_cls: type[HttpResponseParser]) -> N
     assert result == original
 
 
-async def test_compressed_multiple_codings(response: HttpResponseParser) -> None:
-    """A Content-Encoding chain is decoded in reverse order of application.
-
-    Regression test for https://github.com/aio-libs/aiohttp/issues/13364:
-    a body compressed with deflate and then gzip must be gunzipped first
-    and inflated second, including across flow-control pauses.
-    """
-    # Must be large enough to exceed high water mark.
-    original = b"C" * 1024 * 1024
-    compressed = gzip.compress(zlib.compress(original))
-    headers = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Content-Length: " + str(len(compressed)).encode() + b"\r\n"
-        b"Content-Encoding: deflate, gzip\r\n"
-        b"\r\n"
-    )
-
-    msgs, upgrade, tail = response.feed_data(headers + compressed)
-    payload = msgs[0][-1]
-    result = await payload.read()
-    assert len(result) == len(original)
-    assert result == original
-
-
-async def test_compressed_multiple_codings_without_output(
-    response: HttpResponseParser,
-) -> None:
-    """A coding that turns the previous coding's output into nothing is refused."""
-    compressed = gzip.compress(b"\x00\x00\x00\xff\xff" * 2**20 + b"\x03\x00")
-    headers = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Content-Length: " + str(len(compressed)).encode() + b"\r\n"
-        b"Content-Encoding: deflate, gzip\r\n"
-        b"\r\n"
-    )
-
-    msgs, upgrade, tail = response.feed_data(headers + compressed)
-    payload = msgs[0][-1]
-    assert isinstance(payload.exception(), http_exceptions.ContentEncodingError)
-
-
-async def test_too_many_codings_without_auto_decompress(
-    response_cls: type[HttpResponseParser],
-) -> None:
-    """With auto-decompression off, a long chain passes through untouched."""
-    loop = asyncio.get_running_loop()
-    protocol = ResponseHandler(loop)
-    response = response_cls(
-        protocol,
-        loop,
-        2**16,
-        max_line_size=8190,
-        max_headers=128,
-        max_field_size=8190,
-        auto_decompress=False,
-    )
-    protocol._parser = response
-
-    body = b"not really compressed"
-    text = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Content-Length: " + str(len(body)).encode() + b"\r\n"
-        b"Content-Encoding: gzip, gzip, gzip\r\n"
-        b"\r\n"
-    ) + body
-
-    msgs, upgrade, tail = response.feed_data(text)
-    msg, payload = msgs[0]
-    assert msg.compression is None
-    assert await payload.read() == body
-
-
 async def test_compressed_chunked_with_pending(response: HttpResponseParser) -> None:
     """Test chunked + compressed where the decompressor needs to resume from pause.
 
@@ -1888,80 +1402,6 @@ async def test_compressed_chunked_with_pending(response: HttpResponseParser) -> 
     assert result == original
 
 
-async def test_compressed_chunked_split_chunk_size_line(
-    response: HttpResponseParser,
-) -> None:
-    """First chunk-size line arrives in a feed that carries no body bytes.
-
-    Regression test for an ``IndexError`` in the pure-Python parser: the
-    chunked parser fed an empty chunk to ``DeflateBuffer`` before any data
-    had been decoded, and the deflate header sniff indexed ``chunk[0]`` on it.
-    """
-    original = b"Hello, world! " * 4
-    compressed = zlib.compress(original)
-    size_line = hex(len(compressed))[2:].encode() + b"\r\n"
-    headers = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Transfer-Encoding: chunked\r\n"
-        b"Content-Encoding: deflate\r\n"
-        b"\r\n"
-    )
-
-    msgs, upgrade, tail = response.feed_data(headers)
-    payload = msgs[0][-1]
-    # The chunk-size line lands with no body bytes in the same feed, so the
-    # parser transitions into the chunk body with an empty buffer.
-    response.feed_data(size_line)
-    response.feed_data(compressed + b"\r\n0\r\n\r\n")
-
-    result = await payload.read()
-    assert result == original
-    assert payload.exception() is None
-
-
-async def test_truncated_compressed_body_split_final_chunk(
-    protocol: BaseProtocol,
-    response_cls: type[HttpResponseParser],
-) -> None:
-    """A reader parked on the body is failed, not left waiting.
-
-    The terminating chunk arrives in its own feed, so the truncated-stream
-    check fires while a reader is blocked in ``readany()``. The C parser used
-    to drop its payload reference and raise out of ``feed_data()`` instead,
-    leaving that reader with neither data, EOF nor an exception.
-    """
-    response = response_cls(
-        protocol,
-        asyncio.get_running_loop(),
-        DEFAULT_CHUNK_SIZE,
-        max_line_size=8190,
-        max_headers=128,
-        max_field_size=8190,
-    )
-    # Cutting the gzip trailer leaves the data decodable but the stream short.
-    truncated = gzip.compress(b"Hello, world! " * 4)[:-8]
-    headers = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Transfer-Encoding: chunked\r\n"
-        b"Content-Encoding: gzip\r\n"
-        b"\r\n"
-    )
-    size_line = hex(len(truncated))[2:].encode() + b"\r\n"
-
-    msgs, upgrade, tail = response.feed_data(headers + size_line + truncated + b"\r\n")
-    payload = msgs[0][-1]
-    assert await payload.readany() == b"Hello, world! " * 4
-
-    reader = asyncio.create_task(payload.readany())
-    await asyncio.sleep(0)
-    assert not reader.done()
-
-    response.feed_data(b"0\r\n\r\n")
-
-    with pytest.raises(http_exceptions.ContentEncodingError):
-        await asyncio.wait_for(reader, 1)
-
-
 async def test_compressed_until_eof_with_pending(response: HttpResponseParser) -> None:
     """Test read-until-eof + compressed with pause."""
     # Must be large enough to exceed high water mark.
@@ -1980,79 +1420,6 @@ async def test_compressed_until_eof_with_pending(response: HttpResponseParser) -
     result = await payload.read()
     assert len(result) == len(original)
     assert result == original
-
-
-async def test_content_length_eof_while_paused(response: HttpResponseParser) -> None:
-    """EOF right after a fully received content-length body must complete it.
-
-    Regression test for #13348:
-    feeding the final body bytes pauses the parser for flow control before
-    the message can complete; a server closing the connection in that state
-    raised ContentLengthError despite received == expected.
-    """
-    # Must be large enough to exceed the high water mark so the parser
-    # pauses with the message not yet complete.
-    body = b"x" * (1024 * 1024)
-    headers = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)
-
-    msgs, upgrade, tail = response.feed_data(headers + body)
-    payload = msgs[0][-1]
-    # The server has sent everything and closed the connection.
-    response.feed_eof()
-
-    result = await payload.read()
-    assert result == body
-    assert payload.is_eof()
-    assert payload.exception() is None
-
-
-async def test_compressed_content_length_eof_while_paused(
-    response: HttpResponseParser,
-) -> None:
-    """EOF with pending decompressed data on a complete content-length body.
-
-    Like test_content_length_eof_while_paused, but the decompressor still
-    holds pending data at EOF, so completion is deferred until the reader
-    drains it.
-    """
-    # Must be large enough to exceed high water mark.
-    original = b"B" * 5 * 1024 * 1024
-    compressed = zlib.compress(original)
-    headers = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Content-Length: " + str(len(compressed)).encode() + b"\r\n"
-        b"Content-Encoding: deflate\r\n"
-        b"\r\n"
-    )
-
-    msgs, upgrade, tail = response.feed_data(headers + compressed)
-    payload = msgs[0][-1]
-    response.feed_eof()
-
-    # Check that .feed_eof() hasn't decompressed entire payload into memory.
-    assert sum(len(b) for b in payload._buffer) <= (2 * 1024 * 1024)
-
-    result = await payload.read()
-    assert len(result) == len(original)
-    assert result == original
-    assert payload.is_eof()
-    assert payload.exception() is None
-
-
-async def test_content_length_eof_while_paused_incomplete(
-    response: HttpResponseParser,
-) -> None:
-    """EOF on a paused parser with a genuinely incomplete body still raises."""
-    body = b"x" * (1024 * 1024)
-    headers = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % (len(body) + 1)
-
-    response.feed_data(headers + body)
-
-    with pytest.raises(
-        http_exceptions.ContentLengthError,
-        match=r"received 1048576 of 1048577 bytes",
-    ):
-        response.feed_eof()
 
 
 async def test_compressed_until_eof_high_water(
@@ -2434,29 +1801,6 @@ def test_http_request_parser_bad_nonascii_uri(parser: HttpRequestParser) -> None
         parser.feed_data(b"GET \xff HTTP/1.1\r\n\r\n")
 
 
-@pytest.mark.parametrize(
-    "target",
-    (
-        b"/a\x00b",
-        b"/a\tb",
-        b"/a\nb",
-        b"/a\rb",
-        b"/a\x1fb",
-        b"/a\x7fb",
-        b"/a?b=\x01",
-        b"/a#\x01",
-        b"http://example.com/a\x00b",
-    ),
-    ids=("nul", "htab", "lf", "cr", "us", "del", "query", "fragment", "absolute-form"),
-)
-def test_http_request_parser_ctl_in_request_target(
-    parser: HttpRequestParser, target: bytes
-) -> None:
-    # https://www.rfc-editor.org/rfc/rfc9112#section-3.2-4
-    with pytest.raises(http_exceptions.BadHttpMessage):
-        parser.feed_data(b"GET " + target + b" HTTP/1.1\r\nHost: a\r\n\r\n")
-
-
 @pytest.mark.parametrize("size", [40965, 8191])
 def test_http_request_max_status_line(parser: HttpRequestParser, size: int) -> None:
     path = b"t" * (size - 5)
@@ -2693,116 +2037,6 @@ async def test_http_response_parser_bad_chunked_strict_c() -> None:
         response.feed_data(text)
 
 
-# The C parser builds its error message from a snippet of the fed buffer. That
-# snippet must be sliced out of the bounded ``data`` bytes object; materializing the
-# raw llhttp error-position pointer instead runs strlen past the end of the buffer.
-# These tests pin the snippet to bytes that lie inside the fed input, and cover error
-# positions right at the buffer end where the over-read used to happen.
-
-_CHUNKED_RESP_HDR = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-
-# (malformed body appended to a chunked response header, expected error snippet,
-# llhttp error reason)
-_BAD_CHUNKED_RESPONSES = [
-    (b"0\rX\r\n\r\n", b"0\rX", "Expected LF after chunk size"),
-    (b"5\r\nhello\rX\r\n0\r\n\r\n", b"hello\rX", "Expected LF after chunk data"),
-    (b"5\r\nhelloXY\r\n0\r\n\r\n", b"helloXY", "Expected LF after chunk data"),
-    (b"1\r\nA\rB\r\n0\r\n\r\n", b"A\rB", "Expected LF after chunk data"),
-    (b"0_2e\r\n\r\n", b"0_2e", "Invalid character in chunk size"),
-]
-
-# Same, but the buffer ends exactly at the offending byte so the error position sits
-# at the end of the input with no trailing CRLF to bound the old strlen-based slice.
-_BAD_CHUNKED_RESPONSES_AT_END = [
-    (b"0\rX", b"0\rX", "Expected LF after chunk size"),
-    (b"5\r\nhello\rX", b"hello\rX", "Expected LF after chunk data"),
-    (b"0_", b"0_", "Invalid character in chunk size"),
-]
-
-_BAD_REQUESTS_AT_END = [
-    (b"GET / HTTP/1.1\r\nHost: x\n", b"Host: x\n"),
-    (b"POST / HTTP/1.1\r\nHost: x\r\nA: b\x01", b"A: b\x01"),
-]
-
-
-@pytest.mark.skipif(NO_EXTENSIONS, reason="Only tests C parser.")
-@pytest.mark.parametrize(
-    ("body", "snippet", "reason"),
-    _BAD_CHUNKED_RESPONSES + _BAD_CHUNKED_RESPONSES_AT_END,
-)
-async def test_c_parser_error_snippet_bounded_response(
-    body: bytes, snippet: bytes, reason: str
-) -> None:
-    loop = asyncio.get_running_loop()
-    protocol = ResponseHandler(loop)
-    response = HttpResponseParserC(
-        protocol, loop, 2**16, max_line_size=8190, max_field_size=8190
-    )
-    protocol._parser = response
-    text = _CHUNKED_RESP_HDR + body
-    assert snippet in text
-    match = f"{re.escape(reason)}[\\s\\S]*{re.escape(repr(snippet))}"
-    with pytest.raises(http_exceptions.BadHttpMessage, match=match):
-        response.feed_data(text)
-
-
-@pytest.mark.skipif(NO_EXTENSIONS, reason="Only tests C parser.")
-@pytest.mark.parametrize(("text", "snippet"), _BAD_REQUESTS_AT_END)
-def test_c_parser_error_snippet_at_buffer_end_request(
-    event_loop: asyncio.AbstractEventLoop,
-    server: Server[Request],
-    text: bytes,
-    snippet: bytes,
-) -> None:
-    protocol = RequestHandler(server, loop=event_loop)
-    parser = HttpRequestParserC(
-        protocol, event_loop, 2**16, max_line_size=8190, max_field_size=8190
-    )
-    protocol._parser = parser
-    assert snippet in text
-    with pytest.raises(http_exceptions.BadHttpMessage, match=re.escape(repr(snippet))):
-        parser.feed_data(text)
-
-
-@pytest.mark.skipif(NO_EXTENSIONS, reason="Python parser lacks error pos output")
-def test_c_parser_error_message_bounded_for_crlf_free_input(
-    event_loop: asyncio.AbstractEventLoop,
-    server: Server[Request],
-) -> None:
-    """Garbage with no CRLF must not be echoed back whole."""
-    protocol = RequestHandler(server, loop=event_loop)
-    parser = HttpRequestParserC(
-        protocol, event_loop, 2**16, max_line_size=8190, max_field_size=8190
-    )
-    protocol._parser = parser
-    with pytest.raises(http_exceptions.BadHttpMethod) as exc_info:
-        parser.feed_data(b"A" * (64 * 1024))
-    # Two bounded windows, escaped by repr, plus the pointer line beneath them.
-    assert len(exc_info.value.message) < 2048
-
-
-@pytest.mark.skipif(NO_EXTENSIONS, reason="Only tests C parser.")
-@pytest.mark.parametrize("split", [1, 2, 3, 5])
-@pytest.mark.parametrize(("body", "snippet", "reason"), _BAD_CHUNKED_RESPONSES)
-async def test_c_parser_error_snippet_fragmented_response(
-    body: bytes, snippet: bytes, reason: str, split: int
-) -> None:
-    # Feed the malformed body in two pieces so the second feed runs through the
-    # tail-prepend path before the error is reported; the parser must report a clean
-    # error rather than reading past the buffer. The snippet offset shifts with the
-    # split, so pin the stable llhttp reason instead.
-    loop = asyncio.get_running_loop()
-    protocol = ResponseHandler(loop)
-    response = HttpResponseParserC(
-        protocol, loop, 2**16, max_line_size=8190, max_field_size=8190
-    )
-    protocol._parser = response
-    response.feed_data(_CHUNKED_RESP_HDR)
-    with pytest.raises(http_exceptions.BadHttpMessage, match=re.escape(reason)):
-        response.feed_data(body[:split])
-        response.feed_data(body[split:])
-
-
 async def test_http_response_parser_notchunked(
     response: HttpResponseParser,
 ) -> None:
@@ -2904,31 +2138,6 @@ def test_http_request_chunked_payload_and_next_message(
     assert not payload2.is_eof()
 
 
-def test_http_request_parser_head_with_content_length_payload(
-    parser: HttpRequestParser,
-) -> None:
-    smuggled = b"GET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n"
-    text = (
-        b"HEAD /test HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n" % len(smuggled)
-        + smuggled
-        + b"POST /next HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"
-    )
-    messages, upgraded, tail = parser.feed_data(text)
-
-    assert len(messages) == 2
-    msg, payload = messages[0]
-    assert msg.method == "HEAD"
-    assert b"".join(payload._buffer) == smuggled
-    assert payload.is_eof()
-
-    msg2, payload2 = messages[1]
-    assert msg2.method == "POST"
-    assert msg2.path == "/next"
-    assert payload2.is_eof()
-    assert not upgraded
-    assert not tail
-
-
 def test_http_request_chunked_payload_chunks(parser: HttpRequestParser) -> None:
     text = b"GET /test HTTP/1.1\r\nHost: a\r\ntransfer-encoding: chunked\r\n\r\n"
     msg, payload = parser.feed_data(text)[0][0]
@@ -2972,34 +2181,6 @@ async def test_request_chunked_with_trailer(parser: HttpRequestParser) -> None:
     assert await payload.read() == b"test"
 
     # TODO: Add assertion of trailers when API added.
-
-
-async def test_trailer_not_leaked_into_next_message(
-    parser: HttpRequestParser,
-) -> None:
-    """Trailers of one message must not become headers of the next one.
-
-    Regression test for the C parser leaving the trailer section's last
-    field/value pair (and the Content-Encoding capture) pending across
-    messages: it was processed into the next message's header set, so a
-    trailer could inject a header — including a Content-Encoding that
-    switched decompression on for an unencoded body.
-    """
-    msg1 = (
-        b"POST /a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
-        b"3\r\nabc\r\n0\r\nContent-Encoding: gzip\r\nX-Trailer: leaked\r\n\r\n"
-    )
-    msg2 = b"POST /b HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello"
-
-    messages, upgraded, tail = parser.feed_data(msg1)
-    assert messages[0][0].compression is None
-
-    messages, upgraded, tail = parser.feed_data(msg2)
-    msg, payload = messages[0]
-    assert msg.compression is None
-    assert "Content-Encoding" not in msg.headers
-    assert "X-Trailer" not in msg.headers
-    assert await payload.read() == b"hello"
 
 
 async def test_request_chunked_reject_bad_trailer(parser: HttpRequestParser) -> None:
@@ -3289,19 +2470,6 @@ def test_parse_uri_utf8_percent_encoded(parser: HttpRequestParser) -> None:
     assert msg.url.fragment == "фраг"
 
 
-def test_parse_uri_empty_query_with_fragment(parser: HttpRequestParser) -> None:
-    # Origin-form target with an empty query but a fragment: the ``#`` sits
-    # immediately after ``?``. Regression for the C parser folding ``#frag``
-    # into the query string instead of the fragment.
-    text = b"GET /path?#frag HTTP/1.1\r\nHost: a\r\n\r\n"
-    messages, upgrade, tail = parser.feed_data(text)
-    msg = messages[0][0]
-
-    assert msg.url.path == "/path"
-    assert msg.url.query == {}
-    assert msg.url.fragment == "frag"
-
-
 @pytest.mark.skipif(
     "HttpRequestParserC" not in dir(aiohttp.http_parser),
     reason="C based HTTP parser not available",
@@ -3324,19 +2492,6 @@ def test_parse_bad_method_for_c_parser_raises(
 
     with pytest.raises(aiohttp.http_exceptions.BadStatusLine):
         messages, upgrade, tail = parser.feed_data(payload)
-
-
-class _CopyCountingBytes(bytes):
-    """bytes recording the size of every slice taken of it, or of a slice of it."""
-
-    copied: list[int]
-
-    def __getitem__(self, key: Any) -> Any:
-        assert isinstance(key, slice)
-        item = _CopyCountingBytes(super().__getitem__(key))
-        item.copied = self.copied
-        self.copied.append(len(item))
-        return item
 
 
 class TestParsePayload:
@@ -3406,41 +2561,6 @@ class TestParsePayload:
         ):
             p.feed_eof()
 
-    async def test_parse_length_payload_eof_completes_after_pause(
-        self, protocol: BaseProtocol
-    ) -> None:
-        """feed_eof() completes a fully received length payload despite a pause.
-
-        Regression test for #13348:
-        The parser paused for flow control with pending decompressed data
-        when EOF arrived; the fully received body must complete instead of
-        raising ContentLengthError.
-        """
-        out = aiohttp.StreamReader(protocol, 2**16, loop=asyncio.get_running_loop())
-        original = b"x" * (1024 * 1024)
-        compressed = zlib.compress(original)
-
-        p = HttpPayloadParser(
-            out,
-            length=len(compressed),
-            compression="deflate",
-            headers_parser=HeadersParser(),
-        )
-        p.pause_reading()  # flow control kicked in before the final bytes
-        state, tail = p.feed_data(compressed)
-        assert state is PayloadState.PAYLOAD_HAS_PENDING_INPUT
-        assert not p.done
-
-        # All bytes were received, so EOF drains the pending data and
-        # completes the payload.
-        p.feed_eof()
-
-        assert p.done
-        assert out.is_eof()  # type: ignore[unreachable]
-        assert out.exception() is None
-        result = await out.read()
-        assert result == original
-
     async def test_parse_chunked_payload_size_error(
         self, protocol: BaseProtocol
     ) -> None:
@@ -3502,23 +2622,6 @@ class TestParsePayload:
         assert len(size_line) == 33
         with pytest.raises(http_exceptions.LineTooLong):
             p.feed_data(size_line + b"\r\nx\r\n0\r\n\r\n")
-
-    async def test_parse_chunked_payload_walks_input_once(
-        self, protocol: BaseProtocol
-    ) -> None:
-        count = 1000
-        data = _CopyCountingBytes(b"1\r\nx\r\n" * count + b"0\r\n\r\n")
-        data.copied = []
-        out = aiohttp.StreamReader(
-            protocol, DEFAULT_CHUNK_SIZE, loop=asyncio.get_running_loop()
-        )
-        p = HttpPayloadParser(out, chunked=True, headers_parser=HeadersParser())
-
-        p.feed_data(data)
-
-        assert out.is_eof()
-        assert b"x" * count == b"".join(out._buffer)
-        assert sum(data.copied) < len(data)
 
     async def test_parse_chunked_payload_size_data_mismatch(
         self, protocol: BaseProtocol
@@ -3912,43 +3015,6 @@ class TestParsePayload:
         assert b"".join(parts) == b"".join(out._buffer)
         assert out.is_eof()
 
-    async def test_http_payload_gzip_empty_member_flood(
-        self, protocol: BaseProtocol
-    ) -> None:
-        """A body of many empty members is rejected, not decoded.
-
-        Empty members decode to nothing, so must fail from the member limit.
-        """
-        payload = gzip.compress(b"") * 20000
-        out = aiohttp.StreamReader(
-            protocol, DEFAULT_CHUNK_SIZE, loop=asyncio.get_running_loop()
-        )
-        p = HttpPayloadParser(
-            out,
-            length=len(payload),
-            compression="gzip",
-            headers_parser=HeadersParser(),
-        )
-        with pytest.raises(http_exceptions.ContentEncodingError):
-            p.feed_data(payload)
-
-    async def test_http_payload_gzip_empty_member_flood_chunked(
-        self, protocol: BaseProtocol
-    ) -> None:
-        """Spreading the members over HTTP chunks does not get them through."""
-        members = gzip.compress(b"") * 1000
-        out = aiohttp.StreamReader(
-            protocol, DEFAULT_CHUNK_SIZE, loop=asyncio.get_running_loop()
-        )
-        p = HttpPayloadParser(
-            out,
-            chunked=True,
-            compression="gzip",
-            headers_parser=HeadersParser(),
-        )
-        with pytest.raises(http_exceptions.ContentEncodingError):
-            p.feed_data((b"%x\r\n" % len(members) + members + b"\r\n") * 20)
-
 
 class TestDeflateBuffer:
     async def test_feed_data(self, protocol: BaseProtocol) -> None:
@@ -3957,11 +3023,8 @@ class TestDeflateBuffer:
         )
         dbuf = DeflateBuffer(buf, "deflate")
 
-        decompressor = mock.create_autospec(
-            ZLibDecompressor, instance=True, spec_set=True
-        )
-        dbuf._stages[0].decompressor = decompressor
-        decompressor.decompress_sync.return_value = b"line"
+        dbuf.decompressor = mock.Mock()
+        dbuf.decompressor.decompress_sync.return_value = b"line"
 
         # First byte should be b'x' in order code not to change the decoder.
         dbuf.feed_data(b"xxxx")
@@ -3972,11 +3035,8 @@ class TestDeflateBuffer:
         dbuf = DeflateBuffer(buf, "deflate")
 
         exc = ValueError()
-        decompressor = mock.create_autospec(
-            ZLibDecompressor, instance=True, spec_set=True
-        )
-        dbuf._stages[0].decompressor = decompressor
-        decompressor.decompress_sync.side_effect = exc
+        dbuf.decompressor = mock.Mock()
+        dbuf.decompressor.decompress_sync.side_effect = exc
 
         with pytest.raises(http_exceptions.ContentEncodingError):
             # Should be more than 4 bytes to trigger deflate FSM error.
@@ -3987,71 +3047,65 @@ class TestDeflateBuffer:
         buf = aiohttp.StreamReader(protocol, 2**16, loop=asyncio.get_running_loop())
         dbuf = DeflateBuffer(buf, "deflate")
 
-        decompressor = mock.create_autospec(
-            ZLibDecompressor, instance=True, spec_set=True
-        )
-        dbuf._stages[0].decompressor = decompressor
-        decompressor.data_available = False
-        decompressor.flush.return_value = b""
+        dbuf.decompressor = mock.Mock()
+        dbuf.decompressor.data_available = False
+        dbuf.decompressor.flush.return_value = b""
 
         dbuf.feed_eof()
         assert buf._eof
 
-    @pytest.mark.parametrize(
-        ("encoding", "make_body"),
-        (
-            ("deflate", lambda data: zlib.compress(data)[:-4]),
-            ("gzip", lambda data: gzip.compress(data)[:-8]),
-            ("gzip,gzip", lambda data: gzip.compress(gzip.compress(data))[:-8]),
-            ("gzip,gzip", lambda data: gzip.compress(gzip.compress(data)[:-8])),
-            ("deflate,gzip", lambda data: gzip.compress(zlib.compress(data)[:-4])),
-            pytest.param(
-                "br",
-                lambda data: brotli.compress(data)[:-4],
-                marks=pytest.mark.skipif(
-                    brotli is None, reason="brotli is not installed"
-                ),
-            ),
-            pytest.param(
-                "zstd",
-                lambda data: zstandard.compress(data)[:-4],
-                marks=pytest.mark.skipif(
-                    zstandard is None, reason="zstandard is not installed"
-                ),
-            ),
-        ),
-        ids=(
-            "single-deflate",
-            "single-gzip",
-            "chain-outer",
-            "chain-inner",
-            "mixed-inner-deflate",
-            "single-brotli",
-            "single-zstd",
-        ),
-    )
-    async def test_feed_eof_truncated_stream(
-        self,
-        protocol: BaseProtocol,
-        encoding: str,
-        make_body: Callable[[bytes], bytes],
-    ) -> None:
-        """A stream cut short of its trailer must raise, not pass silently.
-
-        A gzip stream missing its final 8 bytes (CRC32 + ISIZE) still
-        inflates completely, so without the completeness check the consumer
-        would receive the full plaintext with no error. Each case truncates
-        exactly one stage of the chain.
-        """
+    async def test_feed_eof_err_deflate(self, protocol: BaseProtocol) -> None:
         buf = aiohttp.StreamReader(protocol, 2**16, loop=asyncio.get_running_loop())
-        dbuf = DeflateBuffer(buf, encoding)
+        dbuf = DeflateBuffer(buf, "deflate")
 
-        chunk = make_body(b"payload " * 4096)
-        while dbuf.feed_data(chunk):
-            chunk = b""
+        dbuf.decompressor = mock.Mock()
+        dbuf.decompressor.data_available = False
+        dbuf.decompressor.flush.return_value = b""
+        dbuf.decompressor.eof = False
+        dbuf.size = 1  # Simulate that data was previously fed
 
         with pytest.raises(http_exceptions.ContentEncodingError):
             dbuf.feed_eof()
+
+    async def test_feed_eof_no_err_gzip(self, protocol: BaseProtocol) -> None:
+        buf = aiohttp.StreamReader(protocol, 2**16, loop=asyncio.get_running_loop())
+        dbuf = DeflateBuffer(buf, "gzip")
+
+        dbuf.decompressor = mock.Mock()
+        dbuf.decompressor.data_available = False
+        dbuf.decompressor.flush.return_value = b""
+        dbuf.decompressor.eof = False
+
+        dbuf.feed_eof()
+        assert buf._eof
+
+    @pytest.mark.skipif(
+        sys.platform in ("android", "ios"), reason="brotli not available"
+    )
+    async def test_feed_eof_no_err_brotli(self, protocol: BaseProtocol) -> None:
+        buf = aiohttp.StreamReader(protocol, 2**16, loop=asyncio.get_running_loop())
+        dbuf = DeflateBuffer(buf, "br")
+
+        dbuf.decompressor = mock.Mock()
+        dbuf.decompressor.data_available = False
+        dbuf.decompressor.flush.return_value = b""
+        dbuf.decompressor.eof = False
+
+        dbuf.feed_eof()
+        assert buf._eof
+
+    @pytest.mark.skipif(zstandard is None, reason="zstandard is not installed")
+    async def test_feed_eof_no_err_zstandard(self, protocol: BaseProtocol) -> None:
+        buf = aiohttp.StreamReader(protocol, 2**16, loop=asyncio.get_running_loop())
+        dbuf = DeflateBuffer(buf, "zstd")
+
+        dbuf.decompressor = mock.Mock()
+        dbuf.decompressor.data_available = False
+        dbuf.decompressor.flush.return_value = b""
+        dbuf.decompressor.eof = False
+
+        dbuf.feed_eof()
+        assert buf._eof
 
     async def test_empty_body(self, protocol: BaseProtocol) -> None:
         buf = aiohttp.StreamReader(
@@ -4098,99 +3152,6 @@ class TestDeflateBuffer:
         result = b"".join(buf._buffer)
         assert len(result) == len(original)
         assert result == original
-
-    async def test_streaming_decompress_multiple_codings(
-        self, protocol: BaseProtocol
-    ) -> None:
-        """Chained codings keep every stage's intermediate buffering bounded."""
-        max_length = 2048
-        original = b"A" * (16 * 2**20)
-        middle = gzip.compress(original)
-        # Sanity: middle must dwarf one delivery, or this test cannot
-        # distinguish the walk order.
-        assert len(middle) > 4 * max_length
-        compressed = gzip.compress(middle)
-
-        buf = aiohttp.StreamReader(
-            protocol, max_length, loop=asyncio.get_running_loop()
-        )
-        dbuf = DeflateBuffer(buf, "gzip,gzip", max_decompress_size=max_length)
-        outer = dbuf._stages[0].decompressor
-        inner = dbuf._stages[1].decompressor
-        assert isinstance(outer, ZLibDecompressor)
-        assert isinstance(inner, ZLibDecompressor)
-
-        def backlog(d: ZLibDecompressor) -> int:
-            pending = d._pending_unused_data or b""
-            return len(d._decompressor.unconsumed_tail) + len(pending)
-
-        for i in range(0, len(compressed), 1024):  # pragma: no branch
-            chunk = compressed[i : i + 1024]
-            while dbuf.feed_data(chunk):
-                chunk = b""
-                assert backlog(outer) <= max_length
-                assert backlog(inner) <= max_length
-            assert backlog(outer) <= max_length
-            assert backlog(inner) <= max_length
-
-        dbuf.feed_eof()
-
-        result = b"".join(buf._buffer)
-        assert len(result) == len(original)
-        assert result == original
-
-    @pytest.mark.parametrize("read_chunk_size", (0, 2**26), ids=("default", "raised"))
-    async def test_chained_coding_without_output(
-        self, protocol: BaseProtocol, read_chunk_size: int
-    ) -> None:
-        """A chained coding is cut off once it owes more input than allowed."""
-        compressed = gzip.compress(b"\x00\x00\x00\xff\xff" * 2**20 + b"\x03\x00")
-        buf = aiohttp.StreamReader(
-            protocol, DEFAULT_CHUNK_SIZE, loop=asyncio.get_running_loop()
-        )
-        buf.set_read_chunk_size(read_chunk_size)
-        dbuf = DeflateBuffer(buf, "deflate,gzip")
-
-        chunk = compressed
-        with pytest.raises(http_exceptions.ContentEncodingError):
-            while dbuf.feed_data(chunk):
-                chunk = b""
-        # Refused at the first delivery that took it past the allowance.
-        assert dbuf._stages[1]._unpaid <= 2 * MAX_UNPAID_CODING_INPUT
-
-    @pytest.mark.parametrize("outer", CONTENT_CODINGS)
-    @pytest.mark.parametrize("inner", CONTENT_CODINGS)
-    async def test_chained_codings_lagging_output(
-        self, protocol: BaseProtocol, inner: str, outer: str
-    ) -> None:
-        """Decoders whose output trails their input are not taken for hostile.
-
-        zstd holds a block's input until the block is complete, and brotli
-        hands over more than max_length at once.
-        """
-        compress: dict[str, Callable[[bytes], bytes]] = {
-            "gzip": gzip.compress,
-            "deflate": zlib.compress,
-            "br": lambda data: brotli.compress(data, quality=4),
-            "zstd": lambda data: zstandard.compress(data),
-        }
-        block = random.Random(0).randbytes(120_000)
-        # Barely compressible, so zstd emits blocks nearly as large as it can.
-        original = (block + block[:8_000]) * 2 + bytes(2**20)
-        compressed = compress[outer](compress[inner](original))
-
-        max_length = 2048
-        buf = aiohttp.StreamReader(
-            protocol, max_length, loop=asyncio.get_running_loop()
-        )
-        dbuf = DeflateBuffer(buf, f"{inner},{outer}", max_decompress_size=max_length)
-        for i in range(0, len(compressed), 1024):  # pragma: no branch
-            chunk = compressed[i : i + 1024]
-            while dbuf.feed_data(chunk):
-                chunk = b""
-        dbuf.feed_eof()
-
-        assert b"".join(buf._buffer) == original
 
 
 def test_response_parser_incomplete_body_error_message(

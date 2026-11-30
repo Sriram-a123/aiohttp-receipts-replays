@@ -1,4 +1,4 @@
-from __future__ import annotations  # TODO(PY314): Remove
+from __future__ import annotations  # TODO(PY311): Remove
 
 import asyncio
 import base64
@@ -14,7 +14,7 @@ from hashlib import md5, sha1, sha256
 from http.cookies import BaseCookie
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Protocol, Unpack
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 from uuid import uuid4
 
@@ -42,7 +42,7 @@ from aiohttp.test_utils import REUSE_ADDRESS
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    # On Windows with Python 3.11, proxy.py's threaded mode can leave
+    # On Windows with Python 3.10/3.11, proxy.py's threaded mode can leave
     # sockets not fully released by the time pytest's unraisableexception
     # plugin collects warnings during teardown. Suppress these warnings
     # since they are not actionable and only affect older Python versions.
@@ -61,11 +61,10 @@ try:
 except ImportError:
     uvloop = None  # type: ignore[assignment]
 
-
-class _RequestMaker(Protocol):
-    def __call__(
-        self, method: str, url: URL, **kwargs: Unpack[ClientRequestArgs]
-    ) -> ClientRequest: ...
+if sys.version_info >= (3, 11):
+    from typing import Unpack
+else:
+    from typing import Any as Unpack
 
 
 # We require pytest-aiohttp to avoid confusing debugging if it's not installed.
@@ -110,11 +109,6 @@ def blockbuster(request: pytest.FixtureRequest) -> Iterator[None]:
         # synchronization in async code.
         # Allow lock.acquire calls to prevent these false positives
         bb.functions["threading.Lock.acquire"].deactivate()
-
-        # aiofastnet uses os.sendfile only on non-blocking sockets.
-        # aiofastnet transports set non-blocking flag for all received socket objects.
-        # blockbuster triggers anyway.
-        bb.functions["os.sendfile"].deactivate()
         yield
 
 
@@ -205,18 +199,6 @@ async def loop_debug_mode() -> AsyncIterator[None]:
         yield
     finally:
         loop.set_debug(False)
-
-
-@pytest.fixture(scope="session")
-def symlinks_supported() -> None:
-    """Skip tests if symlinks not support (e.g. Windows permission problem)."""
-    with TemporaryDirectory() as tmp_dir:
-        target = Path(tmp_dir) / "symlink-target"
-        target.touch()
-        try:
-            (Path(tmp_dir) / "symlink").symlink_to(target)
-        except OSError as exc:  # pragma: no cover
-            pytest.skip(f"requires privilege to create symlinks: {exc}")
 
 
 @pytest.fixture
@@ -445,7 +427,9 @@ def parametrize_zlib_backend(
 
 
 @pytest.fixture
-async def make_client_request() -> AsyncIterator[_RequestMaker]:
+async def make_client_request() -> (
+    AsyncIterator[Callable[[str, URL, Unpack[ClientRequestArgs]], ClientRequest]]
+):
     """Fixture to help creating test ClientRequest objects with defaults."""
     requests: list[ClientRequest] = []
     sessions: list[ClientSession] = []

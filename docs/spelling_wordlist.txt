@@ -4,7 +4,6 @@ ABI
 addons
 aiodns
 aioes
-aiofastnet
 aiohttp
 aiohttpdemo
 aiohttp’s
@@ -83,7 +82,6 @@ codspeed
 Codings
 committer
 committers
-Conda
 config
 Config
 configs
@@ -141,14 +139,12 @@ fallback
 fallbacks
 filename
 finalizers
-Firefox
 formatter
 formatters
 frontend
 getall
 gethostbyname
 github
-Gitter
 google
 gunicorn
 gunicorn’s
@@ -189,7 +185,6 @@ keepalive
 keepalived
 keepalives
 keepaliving
-KTLS
 kib
 KiB
 kwarg
@@ -234,7 +229,6 @@ namedtuple
 nameservers
 namespace
 netrc
-NIC
 nginx
 Nginx
 Nikolay
@@ -244,7 +238,6 @@ nowait
 OAuth
 Online
 optimizations
-OpenSSL
 orjson
 os
 outcoming
@@ -318,7 +311,6 @@ resolvers
 reusage
 reuseconn
 riscv64
-RSV1
 Runit
 runtime
 runtimes
@@ -346,7 +338,6 @@ subclasses
 subdirectory
 submodules
 subpackage
-subprocess
 subprotocol
 subprotocols
 subtype
@@ -363,7 +354,6 @@ TCP
 teardown
 Teardown
 TestClient
-testsuite
 Testsuite
 Tf
 timestamps
@@ -381,7 +371,6 @@ un
 unawaited
 unclosed
 undercounting
-unencrypted
 unescaped
 unhandled
 unicode

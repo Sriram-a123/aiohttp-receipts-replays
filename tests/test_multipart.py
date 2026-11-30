@@ -1,14 +1,10 @@
 import asyncio
-import base64
-import binascii
 import gzip
 import io
 import json
 import pathlib
 import sys
-from collections.abc import AsyncIterator
 from types import TracebackType
-from typing import Self
 from unittest import mock
 
 import pytest
@@ -26,16 +22,20 @@ from aiohttp.hdrs import (
 )
 from aiohttp.helpers import DEFAULT_CHUNK_SIZE, HeadersDictProxy, parse_mimetype
 from aiohttp.multipart import (
-    _QP_BLOCK_SIZE,
     BodyPartReader,
     BodyPartReaderPayload,
-    MultipartPayloadWriter,
     MultipartReader,
     MultipartResponseWrapper,
-    _encode_quoted_printable_line,
 )
 from aiohttp.streams import StreamReader
 from aiohttp.web_exceptions import HTTPRequestEntityTooLarge
+
+if sys.version_info >= (3, 11):
+    from typing import Self
+else:
+    from typing import TypeVar
+
+    Self = TypeVar("Self", bound="Stream")
 
 BOUNDARY: bytes = b"--:"
 
@@ -85,8 +85,7 @@ class Stream(StreamReader):
         return self.content.read(size)
 
     def at_eof(self) -> bool:
-        with self.content.getbuffer() as buf:
-            return self.content.tell() == len(buf)
+        return self.content.tell() == len(self.content.getbuffer())
 
     async def readline(self, *, max_line_length: int | None = None) -> bytes:
         return self.content.readline()
@@ -203,14 +202,6 @@ class TestPartReader:
             c3 = await obj.read_chunk(8)
         assert c1 + c2 == b"Hello, world!"
         assert c3 == b""
-
-    async def test_read_chunk_with_zero_content_length(self) -> None:
-        with Stream(b"\r\n--:--\r\n") as stream:
-            d = HeadersDictProxy(CIMultiDict({"Content-Length": "0"}))
-            obj = aiohttp.BodyPartReader(BOUNDARY, d, stream)
-            result = await obj.read_chunk(4)
-            assert obj.at_eof()
-        assert b"" == result
 
     async def test_read_incomplete_chunk(self) -> None:
         with Stream(b"") as stream:
@@ -372,6 +363,7 @@ class TestPartReader:
             result = await obj.read(decode=True)
         assert b"Time to Relax!" == result
 
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="wbits not available")
     async def test_read_with_content_encoding_deflate(self) -> None:
         content = b"A" * 1_000_000  # Large enough to exceed max_length.
         compressed = ZLibBackend.compress(content, wbits=-ZLibBackend.MAX_WBITS)
@@ -431,7 +423,7 @@ class TestPartReader:
             obj = aiohttp.BodyPartReader(BOUNDARY, h, stream)
             result = b""
             while not obj.at_eof():
-                chunk = await obj.read_chunk(size=8)
+                chunk = await obj.read_chunk(size=6)
                 result += obj.decode(chunk)
         assert b"Time to Relax!" == result
 
@@ -441,126 +433,10 @@ class TestPartReader:
             obj = aiohttp.BodyPartReader(BOUNDARY, h, stream)
             result = b""
             while not obj.at_eof():
-                chunk = await obj.read_chunk(size=8)
+                chunk = await obj.read_chunk(size=6)
                 async for decoded_chunk in obj.decode_iter(chunk):
                     result += decoded_chunk
         assert b"Time to Relax!" == result
-
-    async def test_read_chunk_base64_content_length_no_overread(self) -> None:
-        # A base64 part whose Content-Length is not a multiple of 4 must not
-        # let the base64 realignment loop read past the declared length into
-        # the boundary and the parts that follow (regression for a negative
-        # `_read_chunk_from_length` chunk_size / StreamReader.read(-1) bypass
-        # of client_max_size).
-        b64 = b"VGltZSB0byBSZWxheCE"  # 19 chars, 19 % 4 == 3 (unpadded)
-        secret = b"secret-from-next-part"
-        rest = b"\r\n--:\r\nContent-Length: %d\r\n\r\n%s\r\n--:--\r\n" % (
-            len(secret),
-            secret,
-        )
-        h = HeadersDictProxy(
-            CIMultiDict(
-                {"CONTENT-LENGTH": str(len(b64)), CONTENT_TRANSFER_ENCODING: "base64"}
-            )
-        )
-        with Stream(b64 + rest) as stream:
-            obj = aiohttp.BodyPartReader(BOUNDARY, h, stream)
-            chunk = await obj.read_chunk(8192)
-            assert chunk == b64
-            assert obj.at_eof()
-            assert secret not in chunk
-            # The following part is left intact on the stream.
-            assert secret in await stream.read()
-
-    async def test_read_chunk_base64_bounded_by_requested_size(self) -> None:
-        # Whole quartets are handed back and the trailing partial quartet is
-        # carried into the next read, so size acts as a cap rather than a
-        # starting point. The carry is subtracted from the next read instead
-        # of being pushed back, so nothing accumulates over a long part: the
-        # lookahead would otherwise gain a couple of bytes on every call.
-        payload = b"x" * 8192
-        h = HeadersDictProxy(CIMultiDict({CONTENT_TRANSFER_ENCODING: "base64"}))
-        body = base64.encodebytes(payload).replace(b"\n", b"\r\n")
-        with Stream(body + b"\r\n--:--") as stream:
-            obj = aiohttp.BodyPartReader(BOUNDARY, h, stream)
-            decoded = b""
-            chunks = []
-            carried = 0
-            while not obj.at_eof():
-                chunks.append(await obj.read_chunk(64))
-                decoded += obj.decode(chunks[-1])
-                carried += bool(obj._b64_carry)
-                assert len(obj._prev_chunk or b"") <= 64
-                assert len(obj._b64_carry) < 64
-        assert decoded == payload
-        assert all(len(c) <= 64 for c in chunks[:-1])
-        # The bound above is only meaningful if the carry is exercised, and
-        # over enough calls for a per-call drift to become visible.
-        assert len(chunks) > 100
-        assert carried > len(chunks) // 2
-
-    async def test_read_chunk_base64_padding_run_does_not_amplify(self) -> None:
-        # A part padded with a long run of insignificant bytes used to make a
-        # single call swallow the whole run. Such a run holds no whole quartet,
-        # so this covers the branch that hands the chunk straight back: it must
-        # still cap the chunk at the size asked for, and must hand back
-        # something every time so callers looping on a truthy chunk make
-        # progress. Nothing is carried here, so this says nothing about the
-        # deferral path -- that is bounded by
-        # test_read_chunk_base64_bounded_by_requested_size.
-        h = HeadersDictProxy(CIMultiDict({CONTENT_TRANSFER_ENCODING: "base64"}))
-        body = b"A" + b" " * (64 * 1024) + b"BBB\r\n--:--"
-        with Stream(body) as stream:
-            obj = aiohttp.BodyPartReader(BOUNDARY, h, stream)
-            while not obj.at_eof():
-                chunk = await obj.read_chunk(8192)
-                assert chunk
-                assert len(chunk) <= 8192
-
-    async def test_read_chunk_base64_length_delimited_carries_quartet(self) -> None:
-        # A length-delimited part has no lookahead (_prev_chunk stays None), so
-        # this covers carrying a partial quartet on that path. The carry is
-        # subtracted from the next read, which the Content-Length accounting
-        # has to agree with, or the part overruns its declared length and the
-        # trailing CRLF check rejects it. Sizes are chosen to land mid-quartet.
-        payload = b"z" * 300
-        b64 = base64.b64encode(payload)
-        h = HeadersDictProxy(
-            CIMultiDict(
-                {"CONTENT-LENGTH": str(len(b64)), CONTENT_TRANSFER_ENCODING: "base64"}
-            )
-        )
-        for size in (6, 7, 9, 13):
-            with Stream(b64 + b"\r\n--:--") as stream:
-                obj = aiohttp.BodyPartReader(BOUNDARY, h, stream)
-                assert obj._prev_chunk is None
-                decoded = b""
-                carried = 0
-                while not obj.at_eof():
-                    decoded += obj.decode(await obj.read_chunk(size))
-                    carried += bool(obj._b64_carry)
-                assert decoded == payload, size
-                # Guard against this quietly becoming a no-op: the point is
-                # that the carry is exercised, not merely that reading works.
-                assert carried > 10, (size, carried)
-
-    @pytest.mark.parametrize("size", (5, 6, 7, 8))
-    async def test_read_chunk_base64_small_size_carry_drains(self, size: int) -> None:
-        # _read_chunk_from_stream refuses to read fewer than boundary_len
-        # bytes, so for a size this small the carry cannot always be
-        # subtracted from the next read. The chunk then has to be allowed over
-        # size: capping it back would read more than it hands back on every
-        # call, and the carry would climb without ever draining.
-        payload = b"q" * 600
-        h = HeadersDictProxy(CIMultiDict({CONTENT_TRANSFER_ENCODING: "base64"}))
-        body = base64.encodebytes(payload).replace(b"\n", b"\r\n")
-        with Stream(body + b"\r\n--:--") as stream:
-            obj = aiohttp.BodyPartReader(BOUNDARY, h, stream)
-            decoded = b""
-            while not obj.at_eof():
-                decoded += obj.decode(await obj.read_chunk(size))
-                assert len(obj._b64_carry) <= size + obj._boundary_len
-        assert decoded == payload
 
     async def test_decode_with_content_encoding_deflate(self) -> None:
         h = HeadersDictProxy(CIMultiDict({CONTENT_ENCODING: "deflate"}))
@@ -1857,295 +1733,6 @@ async def test_multipart_writer_reusability_with_io_payloads(
     assert bytes1 == bytes3
 
 
-async def test_as_bytes_async_iterable_part_remains_reusable(
-    buf: bytearray,
-    stream: AbstractStreamWriter,
-    writer: aiohttp.MultipartWriter,
-) -> None:
-    """as_bytes() must not irreversibly drain parts backed by async iterables."""
-
-    async def gen() -> AsyncIterator[bytes]:
-        yield b"chunk one "
-        yield b"chunk two"
-
-    writer.append(gen(), {CONTENT_TYPE: "application/octet-stream"})
-
-    bytes1 = await writer.as_bytes()
-    bytes2 = await writer.as_bytes()
-    assert bytes1 == bytes2
-    assert b"chunk one chunk two" in bytes1
-
-    await writer.write(stream)
-    assert bytes(buf) == bytes1
-
-
-async def test_as_bytes_form_data_matches_write(
-    buf: bytearray, stream: AbstractStreamWriter
-) -> None:
-    with aiohttp.MultipartWriter("form-data", boundary=":") as writer:
-        writer.append("value")
-    await writer.write(stream)
-
-    assert await writer.as_bytes() == bytes(buf)
-
-
-async def test_writer_decode_deprecated(writer: aiohttp.MultipartWriter) -> None:
-    writer.append("foo bar")
-
-    with pytest.warns(DeprecationWarning, match="as_bytes"):
-        assert "foo bar" in writer.decode()
-
-
-async def test_writer_as_bytes_encoding_params_deprecated(
-    writer: aiohttp.MultipartWriter,
-) -> None:
-    writer.append("foo bar")
-
-    with pytest.warns(DeprecationWarning, match="encoding and errors"):
-        with_params = await writer.as_bytes("utf-8")
-    assert with_params == await writer.as_bytes()
-
-
-@pytest.mark.usefixtures("parametrize_zlib_backend")
-@pytest.mark.parametrize("encoding", ("gzip", "deflate"))
-async def test_writer_as_bytes_applies_content_encoding(
-    buf: bytearray,
-    stream: AbstractStreamWriter,
-    writer: aiohttp.MultipartWriter,
-    encoding: str,
-) -> None:
-    """as_bytes() must apply part Content-Encoding just like write() does."""
-    writer.append("Time to Relax!", {CONTENT_ENCODING: encoding})
-    await writer.write(stream)
-    result = await writer.as_bytes()
-
-    assert result == bytes(buf)
-
-    _, message = result.split(b"\r\n\r\n", 1)
-    wbits = 16 + ZLibBackend.MAX_WBITS if encoding == "gzip" else -ZLibBackend.MAX_WBITS
-    decompressor = ZLibBackend.decompressobj(wbits=wbits)
-    data = decompressor.decompress(message.split(b"\r\n")[0])
-    data += decompressor.flush()
-    assert b"Time to Relax!" == data
-
-
-async def test_writer_as_bytes_applies_content_transfer_encoding_qp(
-    buf: bytearray, stream: AbstractStreamWriter, writer: aiohttp.MultipartWriter
-) -> None:
-    """as_bytes() must apply quoted-printable encoding just like write() does."""
-    writer.append("Привет, мир!", {CONTENT_TRANSFER_ENCODING: "quoted-printable"})
-    await writer.write(stream)
-    result = await writer.as_bytes()
-
-    assert result == bytes(buf)
-    _, message = result.split(b"\r\n\r\n", 1)
-    assert (
-        b"=D0=9F=D1=80=D0=B8=D0=B2=D0=B5=D1=82,"
-        b" =D0=BC=D0=B8=D1=80!" == message.split(b"\r\n")[0]
-    )
-
-
-@pytest.mark.parametrize(
-    "chunks",
-    (
-        pytest.param((b"line one\r", b"\nline two\r\n"), id="crlf-split"),
-        pytest.param((b"x" * 100, b"y" * 100 + b"\r\n"), id="long-line-split"),
-        pytest.param((b"hello ", b"world\r\n"), id="space-at-chunk-end"),
-        pytest.param((b"tab\t", b"stop\r\n"), id="tab-at-chunk-end"),
-    ),
-)
-async def test_writer_qp_wire_matches_as_bytes_across_chunk_splits(
-    buf: bytearray,
-    stream: AbstractStreamWriter,
-    writer: aiohttp.MultipartWriter,
-    chunks: list[bytes],
-) -> None:
-    """Quoted-printable output must not depend on payload chunk boundaries.
-
-    Any chunking sensitivity makes the wire bytes diverge from as_bytes()
-    (which digest auth hashes for qop=auth-int) and can corrupt line
-    endings split across chunks.
-    """
-
-    async def gen() -> AsyncIterator[bytes]:
-        for chunk in chunks:
-            yield chunk
-
-    writer.append(gen(), {CONTENT_TRANSFER_ENCODING: "quoted-printable"})
-    result = await writer.as_bytes()
-    await writer.write(stream)
-
-    assert result == bytes(buf)
-    _, wire_body = bytes(buf).split(b"\r\n\r\n", 1)
-    qp_body = wire_body.rsplit(b"\r\n--:--\r\n", 1)[0]
-    assert binascii.a2b_qp(qp_body) == b"".join(chunks)
-
-
-@pytest.mark.parametrize(
-    "chunks",
-    (
-        pytest.param((b"a", b"bc", b"defg"), id="unaligned-groups"),
-        pytest.param((b"ab", b"cd", b"ef", b"g"), id="two-byte-chunks"),
-    ),
-)
-async def test_writer_base64_wire_matches_as_bytes_across_chunk_splits(
-    buf: bytearray,
-    stream: AbstractStreamWriter,
-    writer: aiohttp.MultipartWriter,
-    chunks: list[bytes],
-) -> None:
-    """Base64 output must not depend on payload chunk boundaries."""
-
-    async def gen() -> AsyncIterator[bytes]:
-        for chunk in chunks:
-            yield chunk
-
-    writer.append(gen(), {CONTENT_TRANSFER_ENCODING: "base64"})
-    result = await writer.as_bytes()
-    await writer.write(stream)
-
-    assert result == bytes(buf)
-    _, wire_body = bytes(buf).split(b"\r\n\r\n", 1)
-    b64_body = wire_body.rsplit(b"\r\n--:--\r\n", 1)[0]
-    assert base64.b64decode(b64_body) == b"".join(chunks)
-
-
-async def test_writer_qp_bytesio_larger_than_chunk_size(
-    buf: bytearray, stream: AbstractStreamWriter, writer: aiohttp.MultipartWriter
-) -> None:
-    """QP output must not depend on the payload's own internal chunking."""
-    body = b"x" * (DEFAULT_CHUNK_SIZE + 50) + b"\r\n"
-    writer.append(io.BytesIO(body), {CONTENT_TRANSFER_ENCODING: "quoted-printable"})
-    result = await writer.as_bytes()
-    await writer.write(stream)
-
-    assert result == bytes(buf)
-    _, wire_body = bytes(buf).split(b"\r\n\r\n", 1)
-    qp_body = wire_body.rsplit(b"\r\n--:--\r\n", 1)[0]
-    assert binascii.a2b_qp(qp_body) == body
-
-
-async def test_writer_qp_newline_free_multi_megabyte_body(
-    buf: bytearray, stream: AbstractStreamWriter, writer: aiohttp.MultipartWriter
-) -> None:
-    """A newline-free multi-megabyte body must not depend on chunking.
-
-    Without a newline the quoted-printable encoder can never complete a
-    line, so the wire bytes must still match as_bytes() and decode to the
-    original.
-    """
-    body = b"a=b \xff\x00\tc\r" * 300_000  # 3 MB, no newline
-    sizes = [65536, 1, 4095, 4096, 4097, 33333]
-
-    async def gen() -> AsyncIterator[bytes]:
-        pos = 0
-        while pos < len(body):
-            size = sizes[pos % len(sizes)]
-            yield body[pos : pos + size]
-            pos += size
-
-    writer.append(gen(), {CONTENT_TRANSFER_ENCODING: "quoted-printable"})
-    result = await writer.as_bytes()
-    await writer.write(stream)
-
-    assert result == bytes(buf)
-    _, wire_body = bytes(buf).split(b"\r\n\r\n", 1)
-    qp_body = wire_body.rsplit(b"\r\n--:--\r\n", 1)[0]
-    assert binascii.a2b_qp(qp_body) == body
-
-
-async def test_multipart_payload_writer_qp_partial_line_buffer_is_bounded(
-    buf: bytearray, stream: AbstractStreamWriter
-) -> None:
-    """A newline-free body must stream without unbounded buffering.
-
-    The partial-line buffer must never retain more than one
-    quoted-printable block between write() calls, and every large input
-    chunk must make progress downstream instead of accumulating.
-    """
-    payload_writer = MultipartPayloadWriter(stream)
-    payload_writer.enable_encoding("quoted-printable")
-
-    body = b"no newline here " * 65_536  # 1 MB, no newline
-    chunk_size = 65_536
-    for pos in range(0, len(body), chunk_size):
-        written_before = len(buf)
-        await payload_writer.write(body[pos : pos + chunk_size])
-        assert payload_writer._encoding_buffer is not None
-        assert len(payload_writer._encoding_buffer) <= _QP_BLOCK_SIZE
-        assert len(buf) > written_before
-    await payload_writer.write_eof()
-
-    assert bytes(buf) == _encode_quoted_printable_line(body)
-    assert binascii.a2b_qp(bytes(buf)) == body
-
-
-@pytest.mark.parametrize(
-    "cr_offset",
-    (_QP_BLOCK_SIZE - 1, _QP_BLOCK_SIZE, 2 * _QP_BLOCK_SIZE - 1),
-)
-@pytest.mark.parametrize("chunk_size", (1, _QP_BLOCK_SIZE, _QP_BLOCK_SIZE + 1))
-async def test_multipart_payload_writer_qp_block_cut_never_splits_crlf(
-    buf: bytearray, stream: AbstractStreamWriter, cr_offset: int, chunk_size: int
-) -> None:
-    r"""A ``\r\n`` pair straddling a block cut must not be split.
-
-    Splitting it would make binascii.b2a_qp emit a bare CR at the end of
-    one block and a bare LF at the start of the next, which RFC 2045
-    forbids on the wire.
-    """
-    body = b"A" * cr_offset + b"\r\n" + b"B" * 100 + b"\n"
-    payload_writer = MultipartPayloadWriter(stream)
-    payload_writer.enable_encoding("quoted-printable")
-
-    for pos in range(0, len(body), chunk_size):
-        await payload_writer.write(body[pos : pos + chunk_size])
-    await payload_writer.write_eof()
-
-    wire = bytes(buf)
-    assert b"\r" not in wire.replace(b"\r\n", b"")  # every CR is part of a CRLF
-    assert binascii.a2b_qp(wire) == body
-    # identical to the one-shot per-line encoder regardless of chunking
-    segments = body.split(b"\n")
-    assert b"" == segments[-1]
-    expected = b"".join(
-        _encode_quoted_printable_line(segment + b"\n") for segment in segments[:-1]
-    )
-    assert wire == expected
-
-
-@pytest.mark.parametrize(
-    "body",
-    (
-        b"x" * 5000 + b"\r\n",  # newline-free block: soft breaks must be CRLF
-        b"=" * 15 + b"x" * 4081 + b"z",  # block break after an already full line
-    ),
-    ids=("crlf_soft_breaks", "no_77_char_line"),
-)
-@pytest.mark.parametrize("chunk_size", (1, _QP_BLOCK_SIZE, _QP_BLOCK_SIZE + 1))
-async def test_multipart_payload_writer_qp_block_output_is_valid(
-    buf: bytearray, stream: AbstractStreamWriter, body: bytes, chunk_size: int
-) -> None:
-    r"""Block-at-a-time encoding must still produce valid quoted-printable.
-
-    binascii.b2a_qp picks LF-only soft breaks for a block without ``\r\n``
-    and wraps lines up to 76 characters, so a soft break appended after
-    its raw output can exceed the RFC 2045 line limit.
-    """
-    payload_writer = MultipartPayloadWriter(stream)
-    payload_writer.enable_encoding("quoted-printable")
-
-    for pos in range(0, len(body), chunk_size):
-        await payload_writer.write(body[pos : pos + chunk_size])
-    await payload_writer.write_eof()
-
-    wire = bytes(buf)
-    assert binascii.a2b_qp(wire) == body
-    lines = wire.split(b"\r\n")
-    assert all(len(line) <= 76 for line in lines)
-    assert all(b"\n" not in line for line in lines)  # no LF-only soft breaks
-
-
 async def test_body_part_reader_payload_as_bytes() -> None:
     """Test that BodyPartReaderPayload.as_bytes raises TypeError."""
     # Create a mock BodyPartReader
@@ -2166,6 +1753,7 @@ async def test_body_part_reader_payload_as_bytes() -> None:
         payload.decode()
 
 
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="No wbits parameter")
 async def test_body_part_reader_payload_write() -> None:
     content = b"A" * 1_000_000  # Large enough to exceed max_length.
     compressed = ZLibBackend.compress(content, wbits=-ZLibBackend.MAX_WBITS)
@@ -2247,59 +1835,3 @@ async def test_multipart_writer_close_with_exceptions() -> None:
     await writer.close()
     assert part1.close.call_count == 1
     assert part2.close.call_count == 1
-
-
-async def test_multipart_writer_consumed_follows_parts() -> None:
-    """A writer holding an unreplayable part must report itself as consumed."""
-
-    async def gen() -> AsyncIterator[bytes]:
-        yield b"chunk1"
-        yield b"chunk2"
-
-    writer = aiohttp.MultipartWriter()
-    writer.append(b"replayable")
-    assert writer.consumed is False
-
-    part = writer.append(gen())
-    assert writer.consumed is False
-
-    stream = mock.Mock()
-    stream.write = mock.AsyncMock()
-    await part.write_with_length(stream, None)
-
-    assert part.consumed is True
-    assert writer.consumed is True
-
-
-async def test_body_part_reader_payload_consumed_after_write() -> None:
-    """A drained body part reader must report itself as consumed."""
-    with Stream(b"Hello, world!\r\n--:--") as stream:
-        body_part = aiohttp.BodyPartReader(
-            BOUNDARY, HeadersDictProxy(CIMultiDict()), stream
-        )
-        payload = BodyPartReaderPayload(body_part)
-        assert payload.consumed is False
-
-        writer = mock.Mock()
-        writer.write = mock.AsyncMock()
-        await payload.write(writer)
-
-        assert payload.consumed is True
-
-
-async def test_multipart_writer_consumed_follows_body_part_reader() -> None:
-    """A writer holding a drained body part reader must report itself consumed."""
-    with Stream(b"Hello, world!\r\n--:--") as stream:
-        body_part = aiohttp.BodyPartReader(
-            BOUNDARY, HeadersDictProxy(CIMultiDict()), stream
-        )
-        writer = aiohttp.MultipartWriter()
-        part = writer.append(body_part)
-        assert writer.consumed is False
-
-        out = mock.Mock()
-        out.write = mock.AsyncMock()
-        await part.write_with_length(out, None)
-
-        assert part.consumed is True
-        assert writer.consumed is True

@@ -1,22 +1,14 @@
 import base64
 import binascii
-import builtins
 import json
 import re
 import sys
 import uuid
 import warnings
 from collections import deque
-from collections.abc import (
-    AsyncIterator,
-    Awaitable,
-    Callable,
-    Iterator,
-    Mapping,
-    Sequence,
-)
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, Union, cast
 from urllib.parse import parse_qsl, unquote, urlencode
 
 from multidict import CIMultiDict
@@ -52,6 +44,13 @@ from .payload import (
 )
 from .streams import StreamReader
 
+if sys.version_info >= (3, 11):
+    from typing import Self
+else:
+    from typing import TypeVar
+
+    Self = TypeVar("Self", bound="BodyPartReader")
+
 __all__ = (
     "MultipartReader",
     "MultipartWriter",
@@ -63,71 +62,8 @@ __all__ = (
 )
 
 
-# The base64 alphabet plus the padding character.
-_BASE64_CHARS = frozenset(
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
-)
-_NON_BASE64_BYTES = bytes(b for b in range(256) if b not in _BASE64_CHARS)
-_QP_BLOCK_SIZE = 4096
-_QP_SOFT_BREAK = b"=\r\n"
-
-
 if TYPE_CHECKING:
     from .client_reqrep import ClientResponse
-
-
-def _encode_qp_block(block: bytes | bytearray) -> bytes:
-    r"""Encode a newline-free block of bytes as quoted-printable.
-
-    binascii.b2a_qp does the wrapping, but its raw output is not safe to
-    glue soft breaks onto: it picks LF-only soft breaks when the input
-    contains no ``\r\n``, and its last line can be the full 76 characters,
-    so a soft break appended after it would make a 77-character line.
-    Normalize soft breaks to CRLF (a literal ``=`` is always encoded as
-    ``=3D``, so ``=\n`` can only be a soft break) and split the last line
-    once if it exceeds 75 characters, without splitting an ``=XX`` escape.
-    """
-    quoted = binascii.b2a_qp(block).replace(b"=\n", b"=\r\n")
-    last_len = len(quoted) - quoted.rfind(b"\n") - 1
-    if last_len > 75:
-        cut = len(quoted) - last_len + 75
-        if quoted[cut - 1] == 0x3D:  # =X|X: escape starts on this line
-            cut -= 1
-        elif quoted[cut - 2] == 0x3D:  # =|XX
-            cut -= 2
-        quoted = quoted[:cut] + _QP_SOFT_BREAK + quoted[cut:]
-    return quoted
-
-
-def _encode_quoted_printable_line(line: bytes | bytearray) -> bytes:
-    r"""Encode one line (any ``\n`` is its final byte) as quoted-printable.
-
-    Lines longer than _QP_BLOCK_SIZE raw bytes are encoded one
-    _QP_BLOCK_SIZE block at a time, with a soft line break inserted
-    between blocks (binascii.a2b_qp decodes a soft break to nothing).
-    A block never ends with ``\r``: the cut moves back one byte so a
-    ``\r\n`` pair is never split across blocks. Cut positions depend only
-    on the bytes before the final ``\n``, matching the cuts the streaming
-    writer makes before that ``\n`` has arrived, so the encoding stays a
-    pure function of the line bytes regardless of chunking.
-    """
-    newline = b""
-    if line.endswith(b"\n"):
-        line, newline = line[:-1], b"\n"
-    parts: list[bytes] = []
-    pos = 0
-    while len(line) - pos > _QP_BLOCK_SIZE:
-        block_end = pos + _QP_BLOCK_SIZE
-        if line[block_end - 1] == 0x0D:  # \r: don't split a \r\n pair
-            block_end -= 1
-        parts.append(_encode_qp_block(line[pos:block_end]))
-        parts.append(_QP_SOFT_BREAK)
-        pos = block_end
-    rest = line[pos:]
-    if newline and rest.endswith(b"\r"):
-        rest, newline = rest[:-1], b"\r\n"
-    parts.append(_encode_qp_block(rest) + newline)
-    return b"".join(parts)
 
 
 class BadContentDispositionHeader(RuntimeWarning):
@@ -213,11 +149,8 @@ def parse_content_disposition(
                 continue
 
             try:
-                value = unquote(value, encoding, "strict").lstrip("\\/")
-            except (builtins.LookupError, UnicodeDecodeError):
-                # The charset is attacker-controlled here; an unknown name
-                # raises the builtin LookupError (the bare name is shadowed in
-                # this module by payload.LookupError).
+                value = unquote(value, encoding, "strict")
+            except UnicodeDecodeError:  # pragma: nocover
                 warnings.warn(BadContentDispositionParam(item))
                 continue
 
@@ -258,48 +191,26 @@ def content_disposition_filename(
     elif name in params:
         return params[name]
     else:
-        # The index is capped at six digits so a header cannot push int() past
-        # CPython's int-to-str limit; a longer run of digits simply never matches.
-        section_re = re.compile(re.escape(name) + r"\*([0-9]{1,6})(\*)?")
-        matches = (
-            (m, value)
-            for key, value in params.items()
-            if (m := section_re.fullmatch(key)) is not None
+        parts = []
+        fnparams = sorted(
+            (key, value) for key, value in params.items() if key.startswith(name_suf)
         )
-        # https://www.rfc-editor.org/info/rfc2231/#section-3
-        # Order numerically.
-        fnparams = sorted(matches, key=lambda mv: int(mv[0].group(1)))
-        parts: list[str] = []
-        # Consecutive encoded sections are decoded as one unit, because a
-        # single multibyte character may be split across a section boundary.
-        pending: list[str] = []
-        encoding = "utf-8"
-        for num, (m, value) in enumerate(fnparams):
-            if m.group(1) != str(num):  # Missing section or leading zero.
-                return None
-            if m.group(2) is not None:  # encoded parameter
-                # https://www.rfc-editor.org/info/rfc2231/#section-4.1
-                if num == 0 and value.count("'") >= 2:
-                    encoding, _, value = value.split("'", 2)
-                    encoding = encoding or "utf-8"
-                pending.append(value)
-                continue
-            if pending:
-                # Current value is not encoded, so process encoding of previous parts
-                try:
-                    parts.append(unquote("".join(pending), encoding, "strict"))
-                except (builtins.LookupError, UnicodeDecodeError):
-                    return None
-                pending.clear()
-            parts.append(value)
-        if pending:
-            try:
-                parts.append(unquote("".join(pending), encoding, "strict"))
-            except (builtins.LookupError, UnicodeDecodeError):
-                return None
+        for num, (key, value) in enumerate(fnparams):
+            _, tail = key.split("*", 1)
+            if tail.endswith("*"):
+                tail = tail[:-1]
+            if tail == str(num):
+                parts.append(value)
+            else:
+                break
         if not parts:
             return None
-        return "".join(parts).lstrip("\\/")
+        value = "".join(parts)
+        if "'" in value:
+            encoding, _, value = value.split("'", 2)
+            encoding = encoding or "utf-8"
+            return unquote(value, encoding, "strict")
+        return value
 
 
 class MultipartResponseWrapper:
@@ -322,7 +233,7 @@ class MultipartResponseWrapper:
 
     async def __anext__(
         self,
-    ) -> "MultipartReader | BodyPartReader":
+    ) -> Union["MultipartReader", "BodyPartReader"]:
         part = await self.next()
         if part is None:
             raise StopAsyncIteration
@@ -334,7 +245,7 @@ class MultipartResponseWrapper:
 
     async def next(
         self,
-    ) -> "MultipartReader | BodyPartReader | None":
+    ) -> Union["MultipartReader", "BodyPartReader"] | None:
         """Emits next multipart reader object."""
         item = await self.stream.next()
         if self.stream.at_eof():
@@ -382,7 +293,6 @@ class BodyPartReader:
             raise ValueError(f"invalid Content-Length: {length!r}")
         self._length = int(length) if length is not None else None
         self._read_bytes = 0
-        self._b64_carry = b""
         self._unread: deque[bytes] = deque()
         self._prev_chunk: bytes | None = None
         self._content_eof = 0
@@ -437,58 +347,42 @@ class BodyPartReader:
         """
         if self._at_eof:
             return b""
-        carry = self._b64_carry
-        want = size - len(carry)
-        if carry:
-            self._b64_carry = b""
-            want = max(want, self._boundary_len)
-        if self._length is not None:
-            fresh = await self._read_chunk_from_length(want)
+        if self._length:
+            chunk = await self._read_chunk_from_length(size)
         else:
-            fresh = await self._read_chunk_from_stream(want)
-        chunk = carry + fresh
-        self._read_bytes += len(fresh)
+            chunk = await self._read_chunk_from_stream(size)
 
-        # base64 decodes in quartets and every chunk is decoded on its own, so
-        # a chunk should not end mid-quartet.
+        # For the case of base64 data, we must read a fragment of size with a
+        # remainder of 0 by dividing by 4 for string without symbols \n or \r
         encoding = self.headers.get(CONTENT_TRANSFER_ENCODING)
         if encoding and encoding.lower() == "base64":
-            chunk = self._align_base64_chunk(chunk, len(carry) + want)
+            stripped_chunk = b"".join(chunk.split())
+            remainder = len(stripped_chunk) % 4
 
+            while remainder != 0 and not self.at_eof():
+                over_chunk_size = 4 - remainder
+                over_chunk = b""
+
+                if self._prev_chunk:
+                    over_chunk = self._prev_chunk[:over_chunk_size]
+                    self._prev_chunk = self._prev_chunk[len(over_chunk) :]
+
+                if len(over_chunk) != over_chunk_size:
+                    over_chunk += await self._content.read(4 - len(over_chunk))
+
+                if not over_chunk:
+                    self._at_eof = True
+
+                stripped_chunk += b"".join(over_chunk.split())
+                chunk += over_chunk
+                remainder = len(stripped_chunk) % 4
+
+        self._read_bytes += len(chunk)
         if self._read_bytes == self._length:
             self._at_eof = True
         if self._at_eof and await self._content.readline() != b"\r\n":
             raise ValueError("Reader did not read all the data or it is malformed")
         return chunk
-
-    def _align_base64_chunk(self, chunk: bytes, size: int) -> bytes:
-        at_end = self._at_eof or (
-            self._length is not None and self._read_bytes >= self._length
-        )
-        if not at_end and len(chunk) > size:
-            self._b64_carry = chunk[size:]
-            chunk = chunk[:size]
-
-        remainder = len(chunk.translate(None, _NON_BASE64_BYTES)) % 4
-        if not remainder or at_end:
-            return chunk
-
-        # Walk back over the trailing partial quartet and carry it into the
-        # next chunk.
-        cut = len(chunk)
-        left = remainder
-        while left:
-            cut -= 1
-            if chunk[cut] in _BASE64_CHARS:
-                left -= 1
-        if not cut:
-            # No whole quartet to hand back, and carrying the lot would make
-            # no progress: the caller asked for this many bytes, and a part
-            # that holds no quartet within them holds none to give.
-            return chunk
-
-        self._b64_carry = chunk[cut:] + self._b64_carry
-        return chunk[:cut]
 
     async def _read_chunk_from_length(self, size: int) -> bytes:
         # Reads body part content chunk of the specified size.
@@ -758,10 +652,6 @@ class BodyPartReaderPayload(Payload):
 
     async def write(self, writer: AbstractStreamWriter) -> None:
         field = self._value
-        # Reading the part drains the underlying stream irreversibly, so mark the
-        # payload consumed up front: even an interrupted write leaves nothing that
-        # a retry or redirect could replay.
-        self._consumed = True
         while chunk := await field.read_chunk(size=DEFAULT_CHUNK_SIZE):
             async for d in field.decode_iter(chunk):
                 await writer.write(d)
@@ -813,7 +703,7 @@ class MultipartReader:
 
     async def __anext__(
         self,
-    ) -> "MultipartReader | BodyPartReader | None":
+    ) -> Union["MultipartReader", BodyPartReader] | None:
         part = await self.next()
         if part is None:
             raise StopAsyncIteration
@@ -839,7 +729,7 @@ class MultipartReader:
 
     async def next(
         self,
-    ) -> "MultipartReader | BodyPartReader | None":
+    ) -> Union["MultipartReader", BodyPartReader] | None:
         """Emits the next multipart body part."""
         # So, if we're at BOF, we need to skip till the boundary.
         if self._at_eof:
@@ -883,7 +773,7 @@ class MultipartReader:
 
     async def fetch_next_part(
         self,
-    ) -> "MultipartReader | BodyPartReader":
+    ) -> Union["MultipartReader", BodyPartReader]:
         """Returns the next body part reader."""
         headers = await self._read_headers()
         return self._get_part_reader(headers)
@@ -891,7 +781,7 @@ class MultipartReader:
     def _get_part_reader(
         self,
         headers: HeadersDictProxy,
-    ) -> "MultipartReader | BodyPartReader":
+    ) -> Union["MultipartReader", BodyPartReader]:
         """Dispatches the response by the `Content-Type` header.
 
         Returns a suitable reader instance.
@@ -1042,11 +932,6 @@ class MultipartWriter(Payload):
         exc_tb: TracebackType | None,
     ) -> None:
         pass
-
-    @property
-    def consumed(self) -> bool:
-        """Whether the writer or any of its parts can no longer be replayed."""
-        return self._consumed or any(part.consumed for part, _, _ in self._parts)
 
     def __iter__(self) -> Iterator[_Part]:
         return iter(self._parts)
@@ -1203,17 +1088,9 @@ class MultipartWriter(Payload):
     def decode(self, encoding: str = "utf-8", errors: str = "strict") -> str:
         """Return string representation of the multipart data.
 
-        .. deprecated:: 3.15
-            Use ``(await writer.as_bytes()).decode()`` instead; this method may
-            do blocking I/O if parts contain file payloads and should
-            not be called in the event loop.
+        WARNING: This method may do blocking I/O if parts contain file payloads.
+        It should not be called in the event loop. Use as_bytes().decode() instead.
         """
-        warnings.warn(
-            "MultipartWriter.decode() is deprecated and will be removed "
-            "in a future release, use (await writer.as_bytes()).decode() instead",
-            DeprecationWarning,
-            stacklevel=2,
-        )
         return "".join(
             "--"
             + self.boundary
@@ -1223,82 +1100,61 @@ class MultipartWriter(Payload):
             for part, _e, _te in self._parts
         )
 
-    async def as_bytes(
-        self, encoding: str | None = None, errors: str | None = None
-    ) -> bytes:
-        """Return the multipart data exactly as write() would serialize it.
+    async def as_bytes(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+        """Return bytes representation of the multipart data.
 
-        ``encoding`` and ``errors`` are ignored and deprecated: the result
-        is the raw serialized body, where each part is encoded according
-        to its own headers.
-
-        .. deprecated:: 3.15
-            The ``encoding`` and ``errors`` parameters have no effect.
+        This method is async-safe and calls as_bytes on underlying payloads.
         """
-        if encoding is not None or errors is not None:
-            warnings.warn(
-                "The encoding and errors parameters are ignored by "
-                "MultipartWriter.as_bytes() and are deprecated",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        buffer: list[bytes] = []
-        await self._write(None, True, buffer)
-        return b"".join(buffer)
+        parts: list[bytes] = []
+
+        # Process each part
+        for part, _e, _te in self._parts:
+            # Add boundary
+            parts.append(b"--" + self._boundary + b"\r\n")
+
+            # Add headers
+            parts.append(part._binary_headers)
+
+            # Add payload content using as_bytes for async safety
+            part_bytes = await part.as_bytes(encoding, errors)
+            parts.append(part_bytes)
+
+            # Add trailing CRLF
+            parts.append(b"\r\n")
+
+        # Add closing boundary
+        parts.append(b"--" + self._boundary + b"--\r\n")
+
+        return b"".join(parts)
 
     async def write(
         self, writer: AbstractStreamWriter, close_boundary: bool = True
     ) -> None:
         """Write body."""
-        await self._write(writer, close_boundary)
-
-    async def _write(
-        self,
-        writer: AbstractStreamWriter | None,
-        close_boundary: bool,
-        buffer: list[bytes] | None = None,
-    ) -> None:
-        """Serialize all parts into ``writer``, or into ``buffer`` if given."""
-        emit: Callable[[bytes], Awaitable[None]]
-        if buffer is None:
-            assert writer is not None
-            emit = writer.write
-        else:
-            emit = MultipartPayloadWriter(None, buffer)._write_chunk
-
         for part, encoding, te_encoding in self._parts:
             if self._is_form_data:
                 # https://datatracker.ietf.org/doc/html/rfc7578#section-4.2
                 assert CONTENT_DISPOSITION in part.headers
                 assert "name=" in part.headers[CONTENT_DISPOSITION]
 
-            await emit(b"--" + self._boundary + b"\r\n")
-            await emit(part._binary_headers)
+            await writer.write(b"--" + self._boundary + b"\r\n")
+            await writer.write(part._binary_headers)
 
             if encoding or te_encoding:
-                w = MultipartPayloadWriter(writer, buffer=buffer)
+                w = MultipartPayloadWriter(writer)
                 if encoding:
                     w.enable_compression(encoding)
                 if te_encoding:
                     w.enable_encoding(te_encoding)
-                if buffer is not None:
-                    # as_bytes() caches async-iterable parts so a later
-                    # network send can replay them, and raises for parts
-                    # that cannot be buffered, before anything is drained.
-                    await w.write(await part.as_bytes())
-                else:
-                    await part.write(w)  # type: ignore[arg-type]
+                await part.write(w)  # type: ignore[arg-type]
                 await w.write_eof()
-            elif buffer is not None:
-                buffer.append(await part.as_bytes())
             else:
-                assert writer is not None
                 await part.write(writer)
 
-            await emit(b"\r\n")
+            await writer.write(b"\r\n")
 
         if close_boundary:
-            await emit(b"--" + self._boundary + b"--\r\n")
+            await writer.write(b"--" + self._boundary + b"--\r\n")
 
     async def close(self) -> None:
         """
@@ -1327,23 +1183,11 @@ class MultipartWriter(Payload):
 
 
 class MultipartPayloadWriter:
-    def __init__(
-        self,
-        writer: AbstractStreamWriter | None,
-        buffer: list[bytes] | None = None,
-    ) -> None:
+    def __init__(self, writer: AbstractStreamWriter) -> None:
         self._writer = writer
-        self._buffer = buffer
         self._encoding: str | None = None
         self._compress: ZLibCompressor | None = None
         self._encoding_buffer: bytearray | None = None
-
-    async def _write_chunk(self, chunk: bytes) -> None:
-        if self._buffer is not None:
-            self._buffer.append(chunk)
-        else:
-            assert self._writer is not None
-            await self._writer.write(chunk)
 
     def enable_encoding(self, encoding: str) -> None:
         if encoding == "base64":
@@ -1351,7 +1195,6 @@ class MultipartPayloadWriter:
             self._encoding_buffer = bytearray()
         elif encoding == "quoted-printable":
             self._encoding = "quoted-printable"
-            self._encoding_buffer = bytearray()
 
     def enable_compression(
         self, encoding: str = "deflate", strategy: int | None = None
@@ -1371,12 +1214,7 @@ class MultipartPayloadWriter:
 
         if self._encoding == "base64":
             if self._encoding_buffer:
-                await self._write_chunk(base64.b64encode(self._encoding_buffer))
-        elif self._encoding == "quoted-printable":
-            if self._encoding_buffer:
-                await self._write_chunk(
-                    _encode_quoted_printable_line(self._encoding_buffer)
-                )
+                await self._writer.write(base64.b64encode(self._encoding_buffer))
 
     async def write(self, chunk: bytes) -> None:
         if self._compress is not None:
@@ -1395,34 +1233,8 @@ class MultipartPayloadWriter:
                 enc_chunk, self._encoding_buffer = (buf[: div * 3], buf[div * 3 :])
                 if enc_chunk:
                     b64chunk = base64.b64encode(enc_chunk)
-                    await self._write_chunk(b64chunk)
+                    await self._writer.write(b64chunk)
         elif self._encoding == "quoted-printable":
-            buf = self._encoding_buffer
-            assert buf is not None
-            buf.extend(chunk)
-
-            # b2a_qp output depends on seeing a complete line, so encode up
-            # to the last newline and keep the partial line buffered until
-            # more data or write_eof() completes it. To bound that buffer,
-            # also flush every complete _QP_BLOCK_SIZE block of the partial
-            # line (with the soft break _encode_quoted_printable_line() puts
-            # after non-final blocks). Flushed data always ends on a line or
-            # block boundary, so the wire bytes stay a pure function of the
-            # payload bytes regardless of chunking.
-            parts: list[bytes] = []
-            start = 0
-            while (end := buf.find(b"\n", start)) != -1:
-                parts.append(_encode_quoted_printable_line(buf[start : end + 1]))
-                start = end + 1
-            while len(buf) - start > _QP_BLOCK_SIZE:
-                block_end = start + _QP_BLOCK_SIZE
-                if buf[block_end - 1] == 0x0D:  # \r: don't split a \r\n pair
-                    block_end -= 1
-                parts.append(_encode_qp_block(buf[start:block_end]))
-                parts.append(_QP_SOFT_BREAK)
-                start = block_end
-            if start:
-                del buf[:start]
-                await self._write_chunk(b"".join(parts))
+            await self._writer.write(binascii.b2a_qp(chunk))
         else:
-            await self._write_chunk(chunk)
+            await self._writer.write(chunk)

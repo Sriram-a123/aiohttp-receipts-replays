@@ -8,7 +8,7 @@ import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeVar, Unpack, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 from unittest import IsolatedAsyncioTestCase, mock
 
 from aiosignal import Signal
@@ -20,7 +20,6 @@ from aiohttp.client import (
     _BaseRequestContextManager,
     _RequestContextManager,
     _RequestOptions,
-    _SessionOptions,
     _WSRequestContextManager,
 )
 
@@ -45,17 +44,22 @@ from .web import (
     UrlMappingMatchInfo,
 )
 from .web_protocol import _RequestHandler
-from .web_runner import _RunnerKwargs
-from .web_server import _ServerOptions
 
 if TYPE_CHECKING:
     from ssl import SSLContext
 else:
     SSLContext = Any
 
+if sys.version_info >= (3, 11) and TYPE_CHECKING:
+    from typing import Unpack
+
+if sys.version_info >= (3, 11):
+    from typing import Self
+else:
+    Self = Any
+
 _ApplicationNone = TypeVar("_ApplicationNone", Application, None)
 _Request = TypeVar("_Request", bound=BaseRequest)
-_ServerRequest = TypeVar("_ServerRequest", bound=BaseRequest)
 
 REUSE_ADDRESS = os.name == "posix" and sys.platform != "cygwin"
 
@@ -114,10 +118,9 @@ class BaseTestServer(ABC, Generic[_Request]):
         self._root = URL(f"{self.scheme}://{absolute_host}:{self.port}")
 
     @abstractmethod
-    async def _make_runner(
-        self, *, handle_signals: bool = False, **kwargs: Unpack[_RunnerKwargs]
-    ) -> BaseRunner[_Request]:
+    async def _make_runner(self, **kwargs: Any) -> BaseRunner[_Request]:
         """Return a new runner for the server."""
+        # TODO(PY311): Use Unpack to specify Server kwargs.
 
     def make_url(self, path: StrOrURL) -> URL:
         assert self._root is not None
@@ -190,10 +193,9 @@ class TestServer(BaseTestServer[Request]):
         self.app = app
         super().__init__(scheme=scheme, host=host, port=port, **kwargs)
 
-    async def _make_runner(
-        self, *, handle_signals: bool = False, **kwargs: Unpack[_RunnerKwargs]
-    ) -> AppRunner:
-        return AppRunner(self.app, handle_signals=handle_signals, **kwargs)
+    async def _make_runner(self, **kwargs: Any) -> AppRunner:
+        # TODO(PY311): Use Unpack to specify Server kwargs.
+        return AppRunner(self.app, **kwargs)
 
 
 class RawTestServer(BaseTestServer[BaseRequest]):
@@ -209,17 +211,10 @@ class RawTestServer(BaseTestServer[BaseRequest]):
         self._handler = handler
         super().__init__(scheme=scheme, host=host, port=port, **kwargs)
 
-    async def _make_runner(
-        self,
-        *,
-        handle_signals: bool = False,
-        shutdown_timeout: float = 60.0,
-        **kwargs: Unpack[_ServerOptions],
-    ) -> ServerRunner:
+    async def _make_runner(self, **kwargs: Any) -> ServerRunner:
+        # TODO(PY311): Use Unpack to specify Server kwargs.
         srv = Server(self._handler, **kwargs)
-        return ServerRunner(
-            srv, handle_signals=handle_signals, shutdown_timeout=shutdown_timeout
-        )
+        return ServerRunner(srv, **kwargs)
 
 
 class TestClient(Generic[_Request, _ApplicationNone]):
@@ -238,23 +233,24 @@ class TestClient(Generic[_Request, _ApplicationNone]):
         server: TestServer,
         *,
         cookie_jar: AbstractCookieJar | None = None,
-        **kwargs: Unpack[_SessionOptions],
+        **kwargs: Any,
     ) -> None: ...
     @overload
     def __init__(
-        self: "TestClient[_ServerRequest, None]",
-        server: BaseTestServer[_ServerRequest],
+        self: "TestClient[_Request, None]",
+        server: BaseTestServer[_Request],
         *,
         cookie_jar: AbstractCookieJar | None = None,
-        **kwargs: Unpack[_SessionOptions],
+        **kwargs: Any,
     ) -> None: ...
     def __init__(  # type: ignore[misc]
         self,
         server: BaseTestServer[_Request],
         *,
         cookie_jar: AbstractCookieJar | None = None,
-        **kwargs: Unpack[_SessionOptions],
+        **kwargs: Any,
     ) -> None:
+        # TODO(PY311): Use Unpack to specify ClientSession kwargs.
         if not isinstance(server, BaseTestServer):
             raise TypeError(
                 "server must be TestServer instance, found type: %r" % type(server)
@@ -313,7 +309,7 @@ class TestClient(Generic[_Request, _ApplicationNone]):
         self._responses.append(resp)
         return resp
 
-    if TYPE_CHECKING:
+    if sys.version_info >= (3, 11) and TYPE_CHECKING:
 
         def request(
             self, method: str, path: StrOrURL, **kwargs: Unpack[_RequestOptions]
@@ -578,7 +574,6 @@ def make_mocked_request(
     payload: StreamReader = EMPTY_PAYLOAD,
     sslcontext: SSLContext | None = None,
     client_max_size: int = 1024**2,
-    client_max_fields: int = 1000,
     loop: Any = ...,
 ) -> Request:
     """Creates mocked web.Request testing purposes.
@@ -603,13 +598,8 @@ def make_mocked_request(
 
     if headers:
         headers = HeadersDictProxy(CIMultiDict(headers))
-        # The parsers decode headers with surrogateescape; this is the inverse.
         raw_hdrs = tuple(
-            (
-                k.encode("utf-8", "surrogateescape"),
-                v.encode("utf-8", "surrogateescape"),
-            )
-            for k, v in headers.items()
+            (k.encode("utf-8"), v.encode("utf-8")) for k, v in headers.items()
         )
     else:
         headers = HeadersDictProxy(CIMultiDict())
@@ -663,14 +653,7 @@ def make_mocked_request(
     protocol.transport = transport
 
     req = Request(
-        message,
-        payload,
-        protocol,
-        writer,
-        task,
-        loop,
-        client_max_size=client_max_size,
-        client_max_fields=client_max_fields,
+        message, payload, protocol, writer, task, loop, client_max_size=client_max_size
     )
 
     match_info = UrlMappingMatchInfo(

@@ -3,7 +3,7 @@ import sys
 import zlib
 from abc import ABC, abstractmethod
 from concurrent.futures import Executor
-from typing import Any, Final, Generic, Protocol, TypedDict, TypeVar, cast
+from typing import Any, Final, Protocol, TypedDict, cast
 
 if sys.version_info >= (3, 12):
     from collections.abc import Buffer
@@ -38,23 +38,6 @@ MAX_SYNC_CHUNK_SIZE = 4096
 # Unlimited decompression constants - different libraries use different conventions
 ZLIB_MAX_LENGTH_UNLIMITED = 0  # zlib uses 0 to mean unlimited
 ZSTD_MAX_LENGTH_UNLIMITED = -1  # zstd uses -1 to mean unlimited
-
-# Concatenated members are decoded through a window that starts small and
-# doubles. A fresh decompressor copies everything past the member it decodes
-# into unused_data, so handing it the whole remaining buffer at every boundary
-# is quadratic over a stream of small members.
-MEMBER_WINDOW_MIN = 64
-MEMBER_WINDOW_MAX = 65536
-
-# Each member costs a new decompressor, so this sets the minimum cost per member
-# as a number of bytes to avoid accepting too many tiny members.
-MEMBER_COST = 32
-MAX_DECOMPRESS_MEMBERS = 1024
-MAX_MEMBER_CREDIT = MAX_DECOMPRESS_MEMBERS * MEMBER_COST
-
-
-class TooManyMembersError(ValueError):
-    """A stream concatenated more members than the caller allows."""
 
 
 class ZLibCompressObjProtocol(Protocol):
@@ -172,19 +155,6 @@ def encoding_to_mode(
     return -ZLibBackend.MAX_WBITS if suppress_deflate_header else ZLibBackend.MAX_WBITS
 
 
-class MemberDecompressObjProtocol(Protocol):
-    def decompress(self, data: Buffer, max_length: int = ...) -> bytes: ...
-
-    @property
-    def eof(self) -> bool: ...
-
-    @property
-    def unused_data(self) -> bytes: ...
-
-
-_DecompressObjT = TypeVar("_DecompressObjT", bound=MemberDecompressObjProtocol)
-
-
 class DecompressionBaseHandler(ABC):
     def __init__(
         self,
@@ -218,100 +188,6 @@ class DecompressionBaseHandler(ABC):
     @abstractmethod
     def data_available(self) -> bool:
         """Return True if more output is available by passing b""."""
-
-    @property
-    @abstractmethod
-    def stream_complete(self) -> bool:
-        """Return True if all input so far forms a complete stream.
-
-        False means the stream was truncated mid-member/mid-frame: some
-        codings (e.g. gzip missing its trailer) still decode the full
-        payload, so callers must consult this at EOF to detect the loss.
-        """
-
-
-class ConcatDecompressionHandler(DecompressionBaseHandler, Generic[_DecompressObjT]):
-    """Handler for a codec whose streams may concatenate independent members.
-
-    Concatenated gzip/deflate members and multi-frame zstd
-    (https://datatracker.ietf.org/doc/html/rfc8878#section-3.1.1) decode the
-    same way: a decompressor handles one member, then flags eof and leaves the
-    rest of the input in unused_data, so every member after it needs a fresh
-    one.
-    """
-
-    # Sentinel this codec's decompress() takes to mean "no output limit".
-    _unlimited: int
-    _decompressor: _DecompressObjT
-    # Input a max_length-capped walk stopped short of, fed back on the next call.
-    _pending_unused_data: bytes | None = None
-    # Input received since the member being decoded started.
-    _member_input: int | None = None
-    # Credit left to start members with.
-    _member_credit: int
-
-    @abstractmethod
-    def _new_decompressor(self) -> _DecompressObjT:
-        """Return a decompressor for the next member."""
-
-    def _start_member(self, unread_bytes: int) -> None:
-        """Replace the spent decompressor with one for the next member.
-
-        ``unread_bytes`` is how much of the input received is still to be decoded.
-        The rest belonged to the member that just ended and is credited before
-        this one is charged, so the balance follows member sizes alone and not
-        how the stream was split across calls.
-        """
-        credit = MAX_MEMBER_CREDIT
-        if self._member_input is not None:
-            credit = min(
-                credit, self._member_credit + self._member_input - unread_bytes
-            )
-        credit -= MEMBER_COST
-        if credit < 0:
-            raise TooManyMembersError("Compressed stream has too many small members")
-        self._member_credit = credit
-        self._member_input = unread_bytes
-        self._decompressor = self._new_decompressor()
-
-    def _decompress_members(self, first: bytes, max_length: int) -> bytes:
-        """Decode the members following the one ``first`` came from."""
-        remaining = memoryview(self._decompressor.unused_data)
-        parts = [first]
-        produced = len(first)
-        pos = 0
-        window = MEMBER_WINDOW_MIN
-        budget = max_length
-
-        while pos < len(remaining):
-            if self._decompressor.eof:
-                # Replace the spent decompressor before the budget check below
-                # can break out of the loop: it still lists these bytes in its
-                # unused_data and would hand them back on the next call.
-                self._start_member(len(remaining) - pos)
-                window = MEMBER_WINDOW_MIN
-            if max_length != self._unlimited:
-                budget = max_length - produced
-                if budget <= 0:
-                    self._pending_unused_data = bytes(remaining[pos:])
-                    break
-
-            end = min(pos + window, len(remaining))
-            chunk = self._decompressor.decompress(remaining[pos:end], budget)
-            if chunk:
-                parts.append(chunk)
-                produced += len(chunk)
-
-            if self._decompressor.eof:
-                pos = end - len(self._decompressor.unused_data)
-            else:
-                pos = end
-                # Doubling the window on each iteration avoids too many calls
-                # when a large member is present, while protecting us from
-                # quadratic usage when members are of window+1 length.
-                window = min(window * 2, MEMBER_WINDOW_MAX)
-
-        return b"".join(parts)
 
 
 class ZLibCompressor:
@@ -389,57 +265,54 @@ class ZLibCompressor:
         )
 
 
-class ZLibDecompressor(ConcatDecompressionHandler[ZLibDecompressObjProtocol]):
-    _unlimited = ZLIB_MAX_LENGTH_UNLIMITED
-
+class ZLibDecompressor(DecompressionBaseHandler):
     def __init__(
         self,
         encoding: str | None = None,
         suppress_deflate_header: bool = False,
         executor: Executor | None = None,
         max_sync_chunk_size: int | None = MAX_SYNC_CHUNK_SIZE,
-        member_per_call: bool = False,
     ):
         super().__init__(executor=executor, max_sync_chunk_size=max_sync_chunk_size)
         self._mode = encoding_to_mode(encoding, suppress_deflate_header)
         self._zlib_backend: Final = ZLibBackendWrapper(ZLibBackend._zlib_backend)
-        self._decompressor = self._new_decompressor()
+        self._decompressor = self._zlib_backend.decompressobj(wbits=self._mode)
         self._last_empty = False
-        # Credit each call brings on top of its input: enough for one member
-        # when a call is a unit that may end one legitimately, however short.
-        self._call_credit = MEMBER_COST if member_per_call else 0
-
-    def _new_decompressor(self) -> ZLibDecompressObjProtocol:
-        return self._zlib_backend.decompressobj(wbits=self._mode)
+        self._pending_unused_data: bytes | None = None
 
     def decompress_sync(
         self, data: Buffer, max_length: int = ZLIB_MAX_LENGTH_UNLIMITED
     ) -> bytes:
-        tail = self._decompressor.unconsumed_tail
         if self._pending_unused_data is not None:
-            tail += self._pending_unused_data
+            data = self._pending_unused_data + bytes(data)
             self._pending_unused_data = None
-        combined = tail + data
-        if self._member_input is not None and (size := len(combined) - len(tail)):
-            self._member_input += size + self._call_credit
-        # Previous member ended exactly at chunk boundary — no unused_data, but the
+        result = self._decompressor.decompress(
+            self._decompressor.unconsumed_tail + data, max_length
+        )
+        # Only way to know that isal has no further data is checking we get no output
+        self._last_empty = result == b""
+
+        # Handle concatenated gzip/deflate streams (multi-member).
+        # After a member ends, unused_data holds the start of the next member.
+        # Create a fresh decompressor for each subsequent member.
+        while self._decompressor.eof and self._decompressor.unused_data:
+            unused = self._decompressor.unused_data
+            self._decompressor = self._zlib_backend.decompressobj(wbits=self._mode)
+            if max_length != ZLIB_MAX_LENGTH_UNLIMITED:
+                max_length -= len(result)
+                if max_length <= 0:
+                    self._pending_unused_data = unused
+                    break
+            chunk = self._decompressor.decompress(unused, max_length)
+            self._last_empty = chunk == b""
+            result += chunk
+
+        # Member ended exactly at chunk boundary — no unused_data, but the
         # next feed_data() call would fail on the spent decompressor.
         # Only reset for gzip; deflate's feed_eof() relies on eof=True to
         # confirm the stream is complete.
-        if (
-            combined
-            and self._decompressor.eof
-            and self._mode > self._zlib_backend.MAX_WBITS
-        ):
-            self._start_member(len(combined))
-        result = self._decompressor.decompress(combined, max_length)
-
-        # Concatenated gzip/deflate stream: decode the members after this one.
-        if self._decompressor.eof and self._decompressor.unused_data:
-            result = self._decompress_members(result, max_length)
-
-        # Only way to know that isal has no further data is checking we get no output
-        self._last_empty = result == b""
+        if self._decompressor.eof and self._mode > self._zlib_backend.MAX_WBITS:
+            self._decompressor = self._zlib_backend.decompressobj(wbits=self._mode)
 
         return result
 
@@ -459,13 +332,8 @@ class ZLibDecompressor(ConcatDecompressionHandler[ZLibDecompressObjProtocol]):
         )
 
     @property
-    def stream_complete(self) -> bool:
-        """True when all input so far ends exactly at a stream/member boundary."""
-        return (
-            self._pending_unused_data is None
-            and not self._decompressor.unconsumed_tail
-            and self._decompressor.eof
-        )
+    def eof(self) -> bool:
+        return self._decompressor.eof
 
 
 class BrotliDecompressor(DecompressionBaseHandler):
@@ -515,15 +383,8 @@ class BrotliDecompressor(DecompressionBaseHandler):
     def data_available(self) -> bool:
         return not self._obj.is_finished() and not self._last_empty
 
-    @property
-    def stream_complete(self) -> bool:
-        """True when the stream reached its end-of-stream marker."""
-        return bool(self._obj.is_finished())
 
-
-class ZSTDDecompressor(ConcatDecompressionHandler["ZstdDecompressor"]):
-    _unlimited = ZSTD_MAX_LENGTH_UNLIMITED
-
+class ZSTDDecompressor(DecompressionBaseHandler):
     def __init__(
         self,
         executor: Executor | None = None,
@@ -534,11 +395,9 @@ class ZSTDDecompressor(ConcatDecompressionHandler["ZstdDecompressor"]):
                 "The zstd decompression is not available. "
                 "Please install `backports.zstd` module"
             )
+        self._obj = ZstdDecompressor()
+        self._pending_unused_data: bytes | None = None
         super().__init__(executor=executor, max_sync_chunk_size=max_sync_chunk_size)
-        self._decompressor = self._new_decompressor()
-
-    def _new_decompressor(self) -> "ZstdDecompressor":
-        return ZstdDecompressor()
 
     def decompress_sync(
         self, data: bytes, max_length: int = ZLIB_MAX_LENGTH_UNLIMITED
@@ -550,26 +409,31 @@ class ZSTDDecompressor(ConcatDecompressionHandler["ZstdDecompressor"]):
             if max_length == ZLIB_MAX_LENGTH_UNLIMITED
             else max_length
         )
-        if self._member_input is not None:
-            self._member_input += (
-                len(data) if type(data) is bytes else memoryview(data).nbytes
-            )
         if self._pending_unused_data is not None:
             data = self._pending_unused_data + data
             self._pending_unused_data = None
-        # Previous frame ended exactly at chunk boundary — no unused_data, but the
-        # next feed_data() call would fail on the spent decompressor.
-        if self._decompressor.eof:
-            if not data:
-                return b""
-            self._start_member(
-                len(data) if type(data) is bytes else memoryview(data).nbytes
-            )
-        result = self._decompressor.decompress(data, zstd_max_length)
+        result = self._obj.decompress(data, zstd_max_length)
 
-        # Concatenated zstd stream: decode the frames after this one.
-        if self._decompressor.eof and self._decompressor.unused_data:
-            result = self._decompress_members(result, zstd_max_length)
+        # Handle multi-frame zstd streams.
+        # https://datatracker.ietf.org/doc/html/rfc8878#section-3.1.1
+        # ZstdDecompressor handles one frame only. When a frame ends,
+        # eof becomes True and any trailing data goes to unused_data.
+        # We create a fresh decompressor to continue with the next frame.
+        while self._obj.eof and self._obj.unused_data:
+            unused_data = self._obj.unused_data
+            self._obj = ZstdDecompressor()
+            if zstd_max_length != ZSTD_MAX_LENGTH_UNLIMITED:
+                zstd_max_length -= len(result)
+                if zstd_max_length <= 0:
+                    self._pending_unused_data = unused_data
+                    break
+            result += self._obj.decompress(unused_data, zstd_max_length)
+
+        # Frame ended exactly at chunk boundary — no unused_data, but the
+        # next feed_data() call would fail on the spent decompressor.
+        # Prepare a fresh one for the next chunk.
+        if self._obj.eof:
+            self._obj = ZstdDecompressor()
 
         return result
 
@@ -579,15 +443,5 @@ class ZSTDDecompressor(ConcatDecompressionHandler["ZstdDecompressor"]):
     @property
     def data_available(self) -> bool:
         return (
-            not self._decompressor.needs_input and not self._decompressor.eof
+            not self._obj.needs_input and not self._obj.eof
         ) or self._pending_unused_data is not None
-
-    @property
-    def stream_complete(self) -> bool:
-        """True when all input so far ends exactly at a frame boundary.
-
-        The decompressor spent by the last frame survives until new data
-        arrives, so eof=True here means the stream ended cleanly, while a
-        stream truncated mid-frame leaves eof=False.
-        """
-        return self._pending_unused_data is None and self._decompressor.eof

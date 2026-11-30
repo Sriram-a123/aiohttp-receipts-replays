@@ -8,7 +8,7 @@ import warnings
 from collections.abc import Iterator, MutableMapping
 from concurrent.futures import Executor
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Optional, TypeVar, Union, cast, overload
 
 from multidict import CIMultiDict, istr
 
@@ -52,7 +52,8 @@ if TYPE_CHECKING:
 _T = TypeVar("_T")
 
 
-class ContentCoding(enum.StrEnum):
+# TODO(py311): Convert to StrEnum for wider use
+class ContentCoding(enum.Enum):
     # The content codings that we have support for.
     #
     # Additional registered codings are listed at:
@@ -81,7 +82,7 @@ class StreamResponse(
     _compression: bool = False
     _compression_strategy: int | None = None
     _compression_force: ContentCoding | None = None
-    _req: "BaseRequest | None" = None
+    _req: Optional["BaseRequest"] = None
     _payload_writer: AbstractStreamWriter | None = None
     _eof_sent: bool = False
     _must_be_empty_body: bool | None = None
@@ -260,25 +261,12 @@ class StreamResponse(
         self, value: int | float | datetime.datetime | str | None
     ) -> None:
         if value is None:
-            # No value: remove the header entirely.
             self._headers.pop(hdrs.LAST_MODIFIED, None)
         elif isinstance(value, (int, float)):
             self._headers[hdrs.LAST_MODIFIED] = time.strftime(
                 "%a, %d %b %Y %H:%M:%S GMT", time.gmtime(math.ceil(value))
             )
         elif isinstance(value, datetime.datetime):
-            if value.utcoffset() is None:
-                warnings.warn(
-                    DeprecationWarning(
-                        "'last_modified' property received an offset-naive datetime, "
-                        "which is interpreted as UTC. This will raise an error in "
-                        "a future version. Please specify a timezone for your "
-                        "datetime object."
-                    ),
-                    stacklevel=2,
-                )
-            if value.microsecond:
-                value = value.replace(microsecond=0) + datetime.timedelta(seconds=1)
             self._headers[hdrs.LAST_MODIFIED] = time.strftime(
                 "%a, %d %b %Y %H:%M:%S GMT", value.utctimetuple()
             )
@@ -431,8 +419,7 @@ class StreamResponse(
         elif (writer.length if self._length_check else self.content_length) != 0:
             # https://www.rfc-editor.org/rfc/rfc9110#section-8.3-5
             headers.setdefault(hdrs.CONTENT_TYPE, "application/octet-stream")
-        if hdrs.DATE not in headers:
-            headers[hdrs.DATE] = rfc822_formatted_time()
+        headers.setdefault(hdrs.DATE, rfc822_formatted_time())
         headers.setdefault(hdrs.SERVER, SERVER_SOFTWARE)
 
         # connection header
@@ -458,7 +445,7 @@ class StreamResponse(
             writer.send_headers()
 
     async def write(
-        self, data: "bytes | bytearray | memoryview[int] | memoryview[bytes]"
+        self, data: Union[bytes, bytearray, "memoryview[int]", "memoryview[bytes]"]
     ) -> None:
         assert isinstance(
             data, (bytes, bytearray, memoryview)
@@ -507,7 +494,7 @@ class StreamResponse(
             info = "not prepared"
         return f"<{self.__class__.__name__} {self.reason} {info}>"
 
-    @overload
+    @overload  # type: ignore[override]
     def __getitem__(self, key: ResponseKey[_T]) -> _T: ...
 
     @overload
@@ -516,7 +503,7 @@ class StreamResponse(
     def __getitem__(self, key: str | ResponseKey[_T]) -> Any:
         return self._state[key]
 
-    @overload
+    @overload  # type: ignore[override]
     def __setitem__(self, key: ResponseKey[_T], value: _T) -> None: ...
 
     @overload
@@ -651,11 +638,7 @@ class Response(StreamResponse):
         # Note: When _body is a Payload (e.g. FilePayload), this may do blocking I/O
         # This is generally safe as most common payloads (BytesPayload, StringPayload)
         # don't do blocking I/O, but be careful with file-based payloads
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore", "MultipartWriter.decode", DeprecationWarning
-            )
-            return self._body.decode(self.charset or "utf-8")
+        return self._body.decode(self.charset or "utf-8")
 
     @text.setter
     def text(self, text: str) -> None:

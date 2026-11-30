@@ -2,8 +2,7 @@ import asyncio
 import signal
 import socket
 from abc import ABC, abstractmethod
-from collections.abc import Callable
-from typing import Any, Generic, TypeVar, Unpack
+from typing import Any, Generic, TypeVar
 
 from yarl import URL
 
@@ -16,55 +15,12 @@ from .web_exceptions import HTTPBadRequest
 from .web_log import AccessLogger
 from .web_protocol import RequestHandler
 from .web_request import BaseRequest, Request
-from .web_server import Server, _ServerKwargs, _ServerOptions
+from .web_server import Server
 
 try:
     from ssl import SSLContext
 except ImportError:  # pragma: no cover
     SSLContext = object  # type: ignore[misc,assignment]
-
-try:
-    import aiofastnet
-except ImportError:
-    aiofastnet = None  # type: ignore[assignment]
-
-
-async def create_server(
-    loop: asyncio.AbstractEventLoop,
-    protocol_factory: Callable[[], asyncio.Protocol],
-    host: str | None = None,
-    port: int | None = None,
-    *,
-    sock: socket.socket | None = None,
-    ssl: SSLContext | None = None,
-    backlog: int = 100,
-    reuse_address: bool | None = None,
-    reuse_port: bool | None = None,
-) -> asyncio.Server:
-    if aiofastnet is not None:
-        return await aiofastnet.create_server(
-            loop,
-            protocol_factory,
-            host,
-            port,
-            sock=sock,
-            ssl=ssl,
-            backlog=backlog,
-            reuse_address=reuse_address,
-            reuse_port=reuse_port,
-        )
-    else:
-        return await loop.create_server(  # type: ignore[unreachable]
-            protocol_factory,
-            host,
-            port,
-            sock=sock,
-            ssl=ssl,
-            backlog=backlog,
-            reuse_address=reuse_address,
-            reuse_port=reuse_port,
-        )
-
 
 __all__ = (
     "BaseSite",
@@ -175,8 +131,7 @@ class TCPSite(BaseSite):
         loop = asyncio.get_running_loop()
         server = self._runner.server
         assert server is not None
-        self._server = await create_server(
-            loop,
+        self._server = await loop.create_server(
             server,
             self._host,
             self._port,
@@ -290,22 +245,9 @@ class SockSite(BaseSite):
         loop = asyncio.get_running_loop()
         server = self._runner.server
         assert server is not None
-        self._server = await create_server(
-            loop, server, sock=self._sock, ssl=self._ssl_context, backlog=self._backlog
+        self._server = await loop.create_server(
+            server, sock=self._sock, ssl=self._ssl_context, backlog=self._backlog
         )
-
-
-class _RunnerKwargs(_ServerOptions, total=False):
-    shutdown_timeout: float
-
-
-class _AppRunnerKwargs(_RunnerKwargs, total=False):
-    handle_signals: bool
-    access_log_class: type[AbstractAccessLogger]
-
-
-class _ServerRunnerKwargs(_ServerKwargs, total=False):
-    shutdown_timeout: float
 
 
 class BaseRunner(ABC, Generic[_Request]):
@@ -316,7 +258,7 @@ class BaseRunner(ABC, Generic[_Request]):
         *,
         handle_signals: bool = False,
         shutdown_timeout: float = 60.0,
-        **kwargs: Unpack[_ServerKwargs],
+        **kwargs: Any,
     ) -> None:
         self._handle_signals = handle_signals
         self._kwargs = kwargs
@@ -421,7 +363,7 @@ class ServerRunner(BaseRunner[BaseRequest]):
         web_server: Server[BaseRequest],
         *,
         handle_signals: bool = False,
-        **kwargs: Unpack[_ServerRunnerKwargs],
+        **kwargs: Any,
     ) -> None:
         super().__init__(handle_signals=handle_signals, **kwargs)
         self._web_server = web_server
@@ -447,27 +389,27 @@ class AppRunner(BaseRunner[Request]):
         *,
         handle_signals: bool = False,
         access_log_class: type[AbstractAccessLogger] = AccessLogger,
-        **kwargs: Unpack[_RunnerKwargs],
+        **kwargs: Any,
     ) -> None:
         if not isinstance(app, Application):
             raise TypeError(
                 f"The first argument should be web.Application instance, got {app!r}"
             )
-        server_kwargs: dict[str, Any] = {**kwargs, "access_log_class": access_log_class}
+        kwargs["access_log_class"] = access_log_class
 
         if app._handler_args:
             for k, v in app._handler_args.items():
-                server_kwargs[k] = v
+                kwargs[k] = v
 
-        if not issubclass(server_kwargs["access_log_class"], AbstractAccessLogger):
+        if not issubclass(kwargs["access_log_class"], AbstractAccessLogger):
             raise TypeError(
                 "access_log_class must be subclass of "
                 "aiohttp.abc.AbstractAccessLogger, got {}".format(
-                    server_kwargs["access_log_class"]
+                    kwargs["access_log_class"]
                 )
             )
 
-        super().__init__(handle_signals=handle_signals, **server_kwargs)
+        super().__init__(handle_signals=handle_signals, **kwargs)
         self._app = app
 
     @property
@@ -507,7 +449,6 @@ class AppRunner(BaseRunner[Request]):
             task,
             loop,
             client_max_size=self.app._client_max_size,
-            client_max_fields=self.app._client_max_fields,
             pre_handler_error=pre_handler_error,
         )
 

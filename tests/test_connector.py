@@ -13,7 +13,7 @@ from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from concurrent import futures
 from contextlib import closing, suppress
-from typing import Any, Literal, NoReturn, Protocol, Unpack
+from typing import Any, Literal, NoReturn
 from unittest import mock
 
 import pytest
@@ -47,12 +47,12 @@ from aiohttp.connector import (
 from aiohttp.resolver import AsyncResolver
 from aiohttp.tracing import Trace
 
+if sys.version_info >= (3, 11):
+    from typing import Unpack
 
-class _RequestMaker(Protocol):
-    def __call__(
-        self, method: str, url: URL, **kwargs: Unpack[ClientRequestArgs]
-    ) -> ClientRequest: ...
-
+    _RequestMaker = Callable[[str, URL, Unpack[ClientRequestArgs]], ClientRequest]
+else:
+    _RequestMaker = Any
 
 HAS_IPV6: bool = socket.has_ipv6
 if HAS_IPV6:  # pragma: no branch
@@ -352,24 +352,6 @@ async def test_close_with_proto_closed_none(key: ConnectionKey) -> None:
     assert conn.closed
 
 
-async def test_close_logs_closed_waiter_exception(key: ConnectionKey) -> None:
-    exc = RuntimeError("close failed")
-
-    proto = mock.create_autospec(ResponseHandler, instance=True)
-    proto.closed = asyncio.get_running_loop().create_future()
-    proto.closed.set_exception(exc)
-
-    conn = aiohttp.BaseConnector()
-    conn._conns[key] = deque([(proto, 0)])
-
-    with mock.patch.object(connector_module.client_logger, "debug") as debug:  # type: ignore[attr-defined]
-        await conn.close()
-
-    proto.close.assert_called_once()
-    debug.assert_called_once_with("Error while closing connector: " + repr(exc))
-    assert conn.closed
-
-
 async def test_get(key: ConnectionKey) -> None:
     loop = asyncio.get_running_loop()
     conn = aiohttp.BaseConnector()
@@ -460,39 +442,6 @@ async def test_get_expired_ssl() -> None:
         assert not conn._conns
         assert conn._cleanup_closed_transports == [transport]
     finally:
-        await conn.close()
-
-
-async def test_get_never_expires_with_keepalive_timeout_none() -> None:
-    loop = asyncio.get_running_loop()
-    conn = aiohttp.BaseConnector(keepalive_timeout=None)
-    key = ConnectionKey("localhost", 80, False, False, None, None)
-    try:
-        proto = create_mocked_conn(loop)
-        conn._conns[key] = deque([(proto, loop.time() - 1000)])
-        connection = await conn._get(key, [])
-        assert connection is not None
-        assert connection.protocol == proto
-        connection.close()
-    finally:
-        await conn.close()
-
-
-async def test_release_with_keepalive_timeout_none_schedules_no_cleanup(
-    key: ConnectionKey,
-) -> None:
-    """_cleanup() asserts a non-None timeout, so nothing may schedule it for None."""
-    loop = asyncio.get_running_loop()
-    conn = aiohttp.BaseConnector(keepalive_timeout=None)
-    with mock.patch.object(conn, "_release_waiter", autospec=True, spec_set=True):
-        proto = create_mocked_conn(loop, should_close=False)
-
-        conn._acquired.add(proto)
-        conn._acquired_per_host[key].add(proto)
-
-        conn._release(key, proto)
-        assert conn._cleanup_handle is None
-        assert conn._conns[key][0][0] == proto
         await conn.close()
 
 
@@ -723,7 +672,7 @@ async def test_tcp_connector_certificate_error(
 
     conn = aiohttp.TCPConnector()
     with mock.patch.object(
-        connector_module,
+        conn._loop,
         "create_connection",
         autospec=True,
         spec_set=True,
@@ -746,7 +695,7 @@ async def test_tcp_connector_server_hostname_default(
     conn = aiohttp.TCPConnector()
 
     with mock.patch.object(
-        connector_module, "create_connection", autospec=True, spec_set=True
+        conn._loop, "create_connection", autospec=True, spec_set=True
     ) as create_connection:
         create_connection.return_value = mock.Mock(), mock.Mock()
 
@@ -764,7 +713,7 @@ async def test_tcp_connector_server_hostname_override(
     conn = aiohttp.TCPConnector()
 
     with mock.patch.object(
-        connector_module, "create_connection", autospec=True, spec_set=True
+        conn._loop, "create_connection", autospec=True, spec_set=True
     ) as create_connection:
         create_connection.return_value = mock.Mock(), mock.Mock()
 
@@ -921,7 +870,7 @@ async def test_tcp_connector_multiple_hosts_errors(
             side_effect=_resolve_host,
         ),
         mock.patch.object(
-            connector_module,
+            conn._loop,
             "create_connection",
             autospec=True,
             spec_set=True,
@@ -1022,7 +971,7 @@ async def test_tcp_connector_happy_eyeballs(
             side_effect=sock_connect,
         ):
             with mock.patch.object(
-                connector_module,
+                conn._loop,
                 "create_connection",
                 autospec=True,
                 spec_set=True,
@@ -1115,7 +1064,7 @@ async def test_tcp_connector_interleave(make_client_request: _RequestMaker) -> N
             side_effect=_resolve_host,
         ),
         mock.patch.object(
-            connector_module,
+            conn._loop,
             "create_connection",
             autospec=True,
             spec_set=True,
@@ -1197,7 +1146,7 @@ async def test_tcp_connector_family_is_respected(
             side_effect=sock_connect,
         ):
             with mock.patch.object(
-                connector_module,
+                conn._loop,
                 "create_connection",
                 autospec=True,
                 spec_set=True,
@@ -1272,7 +1221,7 @@ async def test_tcp_connector_multiple_hosts_one_timeout(
 
         if ip == ip1:
             timeout_error = True
-            raise TimeoutError
+            raise asyncio.TimeoutError
 
         if ip == ip2:
             mock_socket = mock.create_autospec(
@@ -1310,7 +1259,7 @@ async def test_tcp_connector_multiple_hosts_one_timeout(
             side_effect=_resolve_host,
         ),
         mock.patch.object(
-            connector_module,
+            conn._loop,
             "create_connection",
             autospec=True,
             spec_set=True,
@@ -2241,6 +2190,10 @@ async def test_tcp_connector_ctor() -> None:
     await conn.close()
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="Use test_tcp_connector_ssl_shutdown_timeout_pre_311 for Python < 3.11",
+)
 async def test_tcp_connector_ssl_shutdown_timeout() -> None:
     # Test default value (no warning expected)
     conn = aiohttp.TCPConnector()
@@ -2264,6 +2217,27 @@ async def test_tcp_connector_ssl_shutdown_timeout() -> None:
     await conn.close()
 
 
+@pytest.mark.skipif(
+    sys.version_info >= (3, 11),
+    reason="This test is for Python < 3.11 runtime warning behavior",
+)
+async def test_tcp_connector_ssl_shutdown_timeout_pre_311() -> None:
+    """Test that both deprecation and runtime warnings are issued on Python < 3.11."""
+    # Test custom value - expect both deprecation and runtime warnings
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        conn = aiohttp.TCPConnector(ssl_shutdown_timeout=1.0)
+        # Should have both deprecation and runtime warnings
+        assert len(w) == 2
+        assert any(issubclass(warn.category, DeprecationWarning) for warn in w)
+        assert any(issubclass(warn.category, RuntimeWarning) for warn in w)
+    assert conn._ssl_shutdown_timeout == 1.0
+    await conn.close()
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11), reason="ssl_shutdown_timeout requires Python 3.11+"
+)
 async def test_tcp_connector_ssl_shutdown_timeout_passed_to_create_connection(
     start_connection: mock.AsyncMock, make_client_request: _RequestMaker
 ) -> None:
@@ -2275,7 +2249,7 @@ async def test_tcp_connector_ssl_shutdown_timeout_passed_to_create_connection(
         conn = aiohttp.TCPConnector(ssl_shutdown_timeout=2.5)
 
     with mock.patch.object(
-        connector_module, "create_connection", autospec=True, spec_set=True
+        conn._loop, "create_connection", autospec=True, spec_set=True
     ) as create_connection:
         create_connection.return_value = mock.Mock(), mock.Mock()
 
@@ -2293,7 +2267,7 @@ async def test_tcp_connector_ssl_shutdown_timeout_passed_to_create_connection(
         conn = aiohttp.TCPConnector(ssl_shutdown_timeout=None)
 
     with mock.patch.object(
-        connector_module, "create_connection", autospec=True, spec_set=True
+        conn._loop, "create_connection", autospec=True, spec_set=True
     ) as create_connection:
         create_connection.return_value = mock.Mock(), mock.Mock()
 
@@ -2312,7 +2286,7 @@ async def test_tcp_connector_ssl_shutdown_timeout_passed_to_create_connection(
         conn = aiohttp.TCPConnector(ssl_shutdown_timeout=2.5)
 
     with mock.patch.object(
-        connector_module, "create_connection", autospec=True, spec_set=True
+        conn._loop, "create_connection", autospec=True, spec_set=True
     ) as create_connection:
         create_connection.return_value = mock.Mock(), mock.Mock()
 
@@ -2323,6 +2297,38 @@ async def test_tcp_connector_ssl_shutdown_timeout_passed_to_create_connection(
             assert "ssl_shutdown_timeout" not in create_connection.call_args.kwargs
 
     await conn.close()
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 11), reason="Test for Python < 3.11")
+async def test_tcp_connector_ssl_shutdown_timeout_not_passed_pre_311(
+    start_connection: mock.AsyncMock, make_client_request: _RequestMaker
+) -> None:
+    # Test that ssl_shutdown_timeout is NOT passed to create_connection on Python < 3.11
+    loop = asyncio.get_running_loop()
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        conn = aiohttp.TCPConnector(ssl_shutdown_timeout=2.5)
+        # Should have both deprecation and runtime warnings
+        assert len(w) == 2
+        assert any(issubclass(warn.category, DeprecationWarning) for warn in w)
+        assert any(issubclass(warn.category, RuntimeWarning) for warn in w)
+
+        with mock.patch.object(
+            conn._loop, "create_connection", autospec=True, spec_set=True
+        ) as create_connection:
+            create_connection.return_value = mock.Mock(), mock.Mock()
+
+            # Test with HTTPS
+            req = make_client_request("GET", URL("https://127.0.0.1"), loop=loop)
+            with closing(await conn.connect(req, [], ClientTimeout())):
+                assert "ssl_shutdown_timeout" not in create_connection.call_args.kwargs
+
+            # Test with HTTP
+            req = make_client_request("GET", URL("http://127.0.0.1"), loop=loop)
+            with closing(await conn.connect(req, [], ClientTimeout())):
+                assert "ssl_shutdown_timeout" not in create_connection.call_args.kwargs
+
+        await conn.close()
 
 
 async def test_tcp_connector_close_abort_ssl_when_shutdown_timeout_zero() -> None:
@@ -2383,6 +2389,78 @@ async def test_tcp_connector_close_doesnt_abort_non_ssl_when_shutdown_timeout_ze
     proto.abort.assert_not_called()
 
 
+async def test_tcp_connector_ssl_shutdown_timeout_warning_pre_311() -> None:
+    """Test that a warning is issued for non-zero ssl_shutdown_timeout on Python < 3.11."""
+    with (
+        mock.patch.object(sys, "version_info", (3, 10, 0)),
+        warnings.catch_warnings(record=True) as w,
+    ):
+        warnings.simplefilter("always")
+        conn = aiohttp.TCPConnector(ssl_shutdown_timeout=5.0)
+
+        # We should get two warnings: deprecation and runtime warning
+        assert len(w) == 2
+
+        # Find each warning type
+        deprecation_warning = next(
+            (warn for warn in w if issubclass(warn.category, DeprecationWarning)), None
+        )
+        runtime_warning = next(
+            (warn for warn in w if issubclass(warn.category, RuntimeWarning)), None
+        )
+
+        assert deprecation_warning is not None
+        assert "ssl_shutdown_timeout parameter is deprecated" in str(
+            deprecation_warning.message
+        )
+
+        assert runtime_warning is not None
+        assert "ssl_shutdown_timeout=5.0 is ignored on Python < 3.11" in str(
+            runtime_warning.message
+        )
+        assert "only ssl_shutdown_timeout=0 is supported" in str(
+            runtime_warning.message
+        )
+
+        # Verify the value is still stored
+        assert conn._ssl_shutdown_timeout == 5.0
+
+        await conn.close()
+
+
+async def test_tcp_connector_ssl_shutdown_timeout_zero_no_warning_pre_311() -> None:
+    """Test that no warning is issued for ssl_shutdown_timeout=0 on Python < 3.11."""
+    with (
+        mock.patch.object(sys, "version_info", (3, 10, 0)),
+        warnings.catch_warnings(record=True) as w,
+    ):
+        warnings.simplefilter("always")
+        conn = aiohttp.TCPConnector(ssl_shutdown_timeout=0)
+
+        # We should get one warning: deprecation
+        assert len(w) == 1
+        assert issubclass(w[0].category, DeprecationWarning)
+        assert "ssl_shutdown_timeout parameter is deprecated" in str(w[0].message)
+        assert conn._ssl_shutdown_timeout == 0
+
+        await conn.close()
+
+
+async def test_tcp_connector_ssl_shutdown_timeout_sentinel_no_warning_pre_311() -> None:
+    """Test that no warning is issued when sentinel is used on Python < 3.11."""
+    with (
+        mock.patch.object(sys, "version_info", (3, 10, 0)),
+        warnings.catch_warnings(record=True) as w,
+    ):
+        warnings.simplefilter("always")
+        conn = aiohttp.TCPConnector()  # Uses sentinel by default
+
+        assert len(w) == 0
+        assert conn._ssl_shutdown_timeout == 0  # Default value
+
+        await conn.close()
+
+
 async def test_tcp_connector_ssl_shutdown_timeout_zero_not_passed(
     start_connection: mock.AsyncMock, make_client_request: _RequestMaker
 ) -> None:
@@ -2394,7 +2472,7 @@ async def test_tcp_connector_ssl_shutdown_timeout_zero_not_passed(
         conn = aiohttp.TCPConnector(ssl_shutdown_timeout=0)
 
     with mock.patch.object(
-        connector_module, "create_connection", autospec=True, spec_set=True
+        conn._loop, "create_connection", autospec=True, spec_set=True
     ) as create_connection:
         create_connection.return_value = mock.Mock(), mock.Mock()
 
@@ -2412,6 +2490,9 @@ async def test_tcp_connector_ssl_shutdown_timeout_zero_not_passed(
     await conn.close()
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 11), reason="ssl_shutdown_timeout requires Python 3.11+"
+)
 async def test_tcp_connector_ssl_shutdown_timeout_nonzero_passed(
     start_connection: mock.AsyncMock, make_client_request: _RequestMaker
 ) -> None:
@@ -2423,7 +2504,7 @@ async def test_tcp_connector_ssl_shutdown_timeout_nonzero_passed(
         conn = aiohttp.TCPConnector(ssl_shutdown_timeout=5.0)
 
     with mock.patch.object(
-        connector_module, "create_connection", autospec=True, spec_set=True
+        conn._loop, "create_connection", autospec=True, spec_set=True
     ) as create_connection:
         create_connection.return_value = mock.Mock(), mock.Mock()
 
@@ -2492,9 +2573,7 @@ async def test_start_tls_exception_with_ssl_shutdown_timeout_zero() -> None:
         mock.patch.object(
             conn, "_get_ssl_context", return_value=ssl.create_default_context()
         ),
-        mock.patch.object(
-            connector_module, "start_tls", side_effect=OSError("TLS failed")
-        ),
+        mock.patch.object(conn._loop, "start_tls", side_effect=OSError("TLS failed")),
     ):
         with pytest.raises(OSError):
             await conn._start_tls_connection(underlying_transport, req, ClientTimeout())
@@ -2504,6 +2583,10 @@ async def test_start_tls_exception_with_ssl_shutdown_timeout_zero() -> None:
     underlying_transport.close.assert_not_called()
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="Use test_start_tls_exception_with_ssl_shutdown_timeout_nonzero_pre_311 for Python < 3.11",
+)
 async def test_start_tls_exception_with_ssl_shutdown_timeout_nonzero() -> None:
     """Test _start_tls_connection exception handling with ssl_shutdown_timeout>0."""
     with pytest.warns(
@@ -2522,9 +2605,7 @@ async def test_start_tls_exception_with_ssl_shutdown_timeout_nonzero() -> None:
         mock.patch.object(
             conn, "_get_ssl_context", return_value=ssl.create_default_context()
         ),
-        mock.patch.object(
-            connector_module, "start_tls", side_effect=OSError("TLS failed")
-        ),
+        mock.patch.object(conn._loop, "start_tls", side_effect=OSError("TLS failed")),
     ):
         with pytest.raises(OSError):
             await conn._start_tls_connection(underlying_transport, req, ClientTimeout())
@@ -2534,30 +2615,39 @@ async def test_start_tls_exception_with_ssl_shutdown_timeout_nonzero() -> None:
     underlying_transport.abort.assert_not_called()
 
 
-async def test_start_tls_connection_returns_none(
-    make_client_request: _RequestMaker,
-) -> None:
-    """A transport closed before the upgrade makes start_tls() return None."""
-    loop = asyncio.get_running_loop()
-    conn = aiohttp.TCPConnector()
-    req = make_client_request("GET", URL("https://example.com"), loop=loop)
+@pytest.mark.skipif(
+    sys.version_info >= (3, 11),
+    reason="This test is for Python < 3.11 runtime warning behavior",
+)
+async def test_start_tls_exception_with_ssl_shutdown_timeout_nonzero_pre_311() -> None:
+    """Test _start_tls_connection exception handling with ssl_shutdown_timeout>0 on Python < 3.11."""
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        conn = aiohttp.TCPConnector(ssl_shutdown_timeout=1.0)
+        # Should have both deprecation and runtime warnings
+        assert len(w) == 2
+        assert any(issubclass(warn.category, DeprecationWarning) for warn in w)
+        assert any(issubclass(warn.category, RuntimeWarning) for warn in w)
 
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        transport, _ = await loop.create_connection(
-            asyncio.Protocol, *listener.getsockname()
-        )
-    transport.close()
+    underlying_transport = mock.Mock()
+    req = mock.Mock()
+    req.server_hostname = None
+    req.host = "example.com"
+    req.is_ssl = mock.Mock(return_value=True)
 
-    # start_tls() returns None on asyncio, but not on aiofastnet.
-    with mock.patch.object(connector_module, "aiofastnet", None):
-        with pytest.raises(aiohttp.ClientConnectorError) as exc_info:
-            await conn._start_tls_connection(transport, req, ClientTimeout())
+    # Patch _get_ssl_context to return a valid context and make start_tls fail
+    with (
+        mock.patch.object(
+            conn, "_get_ssl_context", return_value=ssl.create_default_context()
+        ),
+        mock.patch.object(conn._loop, "start_tls", side_effect=OSError("TLS failed")),
+    ):
+        with pytest.raises(OSError):
+            await conn._start_tls_connection(underlying_transport, req, ClientTimeout())
 
-    assert "Failed to start TLS" in exc_info.value.os_error.args[0]
-
-    await conn.close()
+    # Should close, not abort
+    underlying_transport.close.assert_called_once()
+    underlying_transport.abort.assert_not_called()
 
 
 def test_client_timeout_total_zero_raises() -> None:
@@ -2584,41 +2674,8 @@ async def test_invalid_ssl_param() -> None:
 
 async def test_tcp_connector_ctor_fingerprint_valid() -> None:
     valid = aiohttp.Fingerprint(hashlib.sha256(b"foo").digest())
-    with pytest.warns(DeprecationWarning, match="ssl parameter is deprecated"):
-        conn = aiohttp.TCPConnector(ssl=valid)
+    conn = aiohttp.TCPConnector(ssl=valid)
     assert conn._ssl is valid
-
-    await conn.close()
-
-
-async def test_tcp_connector_ssl_deprecated() -> None:
-    with pytest.warns(
-        DeprecationWarning,
-        match="ssl parameter is deprecated since 4.0 and scheduled for removal in 5.0",
-    ):
-        conn = aiohttp.TCPConnector(ssl=False)
-    assert conn._ssl is False
-
-    await conn.close()
-
-
-async def test_tcp_connector_ssl_default_not_deprecated() -> None:
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        conn = aiohttp.TCPConnector()
-    assert conn._ssl is True
-
-    await conn.close()
-
-
-async def test_tcp_connector_fingerprint_from_deprecated_ssl_param() -> None:
-    """The deprecated connector-level ssl is still used when the request has none."""
-    fingerprint = aiohttp.Fingerprint(hashlib.sha256(b"foo").digest())
-    with pytest.warns(DeprecationWarning, match="ssl parameter is deprecated"):
-        conn = aiohttp.TCPConnector(ssl=fingerprint)
-    req = mock.Mock()
-    req.ssl = True
-    assert conn._get_fingerprint(req) is fingerprint
 
     await conn.close()
 
@@ -2702,8 +2759,7 @@ async def test___get_ssl_context2() -> None:
 
 async def test___get_ssl_context3() -> None:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    with pytest.warns(DeprecationWarning, match="ssl parameter is deprecated"):
-        conn = aiohttp.TCPConnector(ssl=ctx)
+    conn = aiohttp.TCPConnector(ssl=ctx)
     req = mock.Mock()
     req.is_ssl.return_value = True
     req.ssl = True
@@ -2714,8 +2770,7 @@ async def test___get_ssl_context3() -> None:
 
 async def test___get_ssl_context4() -> None:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    with pytest.warns(DeprecationWarning, match="ssl parameter is deprecated"):
-        conn = aiohttp.TCPConnector(ssl=ctx)
+    conn = aiohttp.TCPConnector(ssl=ctx)
     req = mock.Mock()
     req.is_ssl.return_value = True
     req.ssl = False
@@ -2726,8 +2781,7 @@ async def test___get_ssl_context4() -> None:
 
 async def test___get_ssl_context5() -> None:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    with pytest.warns(DeprecationWarning, match="ssl parameter is deprecated"):
-        conn = aiohttp.TCPConnector(ssl=ctx)
+    conn = aiohttp.TCPConnector(ssl=ctx)
     req = mock.Mock()
     req.is_ssl.return_value = True
     req.ssl = aiohttp.Fingerprint(hashlib.sha256(b"1").digest())
@@ -3937,26 +3991,20 @@ async def test_default_use_dns_cache() -> None:
 
 
 async def test_resolver_not_called_with_address_is_ip(
-    make_client_request: _RequestMaker,
+    unused_tcp_port: int, make_client_request: _RequestMaker
 ) -> None:
     resolver = mock.MagicMock()
     connector = aiohttp.TCPConnector(resolver=resolver)
 
-    # A held, bound, non-listening socket refuses connections deterministically
-    # and keeps the port from being taken by a listener in the meantime.
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    req = make_client_request(
+        "GET",
+        URL(f"http://127.0.0.1:{unused_tcp_port}"),
+        loop=asyncio.get_running_loop(),
+        response_class=mock.Mock(),
+    )
 
-        req = make_client_request(
-            "GET",
-            URL(f"http://127.0.0.1:{port}"),
-            loop=asyncio.get_running_loop(),
-            response_class=mock.Mock(),
-        )
-
-        with pytest.raises(OSError):
-            await connector.connect(req, [], ClientTimeout())
+    with pytest.raises(OSError):
+        await connector.connect(req, [], ClientTimeout())
 
     resolver.resolve.assert_not_called()
 
@@ -3964,7 +4012,7 @@ async def test_resolver_not_called_with_address_is_ip(
 
 
 async def test_tcp_connector_raise_connector_ssl_error(
-    aiohttp_server: AiohttpServer, ssl_ctx: ssl.SSLContext
+    aiohttp_server: AiohttpServer, ssl_ctx: ssl.SSLContext, unused_tcp_port: int
 ) -> None:
     async def handler(request: web.Request) -> NoReturn:
         assert False
@@ -3974,7 +4022,7 @@ async def test_tcp_connector_raise_connector_ssl_error(
 
     srv = await aiohttp_server(app, ssl=ssl_ctx)
 
-    conn = aiohttp.TCPConnector()
+    conn = aiohttp.TCPConnector(local_addr=("127.0.0.1", unused_tcp_port))
 
     session = aiohttp.ClientSession(connector=conn)
     url = srv.make_url("/")
@@ -4008,6 +4056,7 @@ async def test_tcp_connector_do_not_raise_connector_ssl_error(
     ssl_ctx: ssl.SSLContext,
     client_ssl_ctx: ssl.SSLContext,
     host: str,
+    unused_tcp_port: int,
 ) -> None:
     async def handler(request: web.Request) -> web.Response:
         return web.Response()
@@ -4016,7 +4065,7 @@ async def test_tcp_connector_do_not_raise_connector_ssl_error(
     app.router.add_get("/", handler)
 
     srv = await aiohttp_server(app, ssl=ssl_ctx)
-    conn = aiohttp.TCPConnector()
+    conn = aiohttp.TCPConnector(local_addr=("127.0.0.1", unused_tcp_port))
 
     # resolving something.localhost with the real DNS resolver does not work on macOS, so we have a stub.
     async def _resolve_host(
@@ -4053,7 +4102,7 @@ async def test_tcp_connector_do_not_raise_connector_ssl_error(
         first_conn = next(iter(conn._conns.values()))[0][0]
 
         assert first_conn.transport is not None
-        _sslcontext = first_conn.transport.get_extra_info("sslcontext")
+        _sslcontext = first_conn.transport._ssl_protocol._sslcontext  # type: ignore[attr-defined]
 
         assert _sslcontext is client_ssl_ctx
         r.close()
@@ -4064,7 +4113,7 @@ async def test_tcp_connector_do_not_raise_connector_ssl_error(
 
 async def test_tcp_connector_uses_provided_local_addr(
     aiohttp_server: AiohttpServer,
-    unused_tcp_port_factory: Callable[[], int],
+    unused_tcp_port: int,
 ) -> None:
     async def handler(request: web.Request) -> web.Response:
         return web.Response()
@@ -4072,19 +4121,19 @@ async def test_tcp_connector_uses_provided_local_addr(
     app = web.Application()
     app.router.add_get("/", handler)
     srv = await aiohttp_server(app)
-    url = srv.make_url("/")
 
-    port = unused_tcp_port_factory()
-    conn = aiohttp.TCPConnector(local_addr=("127.0.0.1", port))
+    conn = aiohttp.TCPConnector(local_addr=("127.0.0.1", unused_tcp_port))
 
     session = aiohttp.ClientSession(connector=conn)
+    url = srv.make_url("/")
+
     r = await session.get(url)
     r.release()
 
     first_conn = next(iter(conn._conns.values()))[0][0]
     assert first_conn.transport is not None
     sockname = first_conn.transport.get_extra_info("sockname")
-    assert sockname == ("127.0.0.1", port)
+    assert sockname == ("127.0.0.1", unused_tcp_port)
     r.close()
     await session.close()
     await conn.close()
@@ -4540,7 +4589,7 @@ async def test_tcp_connector_socket_factory(
         )
 
         with mock.patch.object(
-            connector_module,
+            conn._loop,
             "create_connection",
             autospec=True,
             spec_set=True,
@@ -4725,64 +4774,3 @@ async def test_tcp_connector_close_race_condition() -> None:
     # After close, new resolves should raise ClientConnectionError
     with pytest.raises(aiohttp.ClientConnectionError, match="Connector is closed"):
         await connector._resolve_host("localhost", 80)
-
-
-async def test_create_connection_uses_loop_when_aiofastnet_missing() -> None:
-    loop = mock.Mock()
-    loop.create_connection = mock.AsyncMock(return_value=(mock.Mock(), mock.Mock()))
-    protocol_factory = mock.Mock()
-    sock = mock.Mock()
-
-    with mock.patch.object(connector_module, "aiofastnet", None):
-        result = await connector_module.create_connection(
-            loop,
-            protocol_factory,
-            ssl=None,
-            sock=sock,
-            server_hostname="example.com",
-            ssl_shutdown_timeout=1.0,
-        )
-
-    assert result is loop.create_connection.return_value
-    expected_kwargs: dict[str, Any] = {
-        "ssl": None,
-        "sock": sock,
-        "server_hostname": "example.com",
-    }
-    expected_kwargs["ssl_shutdown_timeout"] = 1.0
-    loop.create_connection.assert_awaited_once_with(
-        protocol_factory,
-        **expected_kwargs,
-    )
-
-
-async def test_start_tls_uses_loop_when_aiofastnet_missing() -> None:
-    loop = mock.Mock()
-    loop.start_tls = mock.AsyncMock(return_value=mock.Mock())
-    transport = mock.Mock()
-    protocol = mock.Mock()
-    sslcontext = ssl.create_default_context()
-
-    with mock.patch.object(connector_module, "aiofastnet", None):
-        result = await connector_module.start_tls(
-            loop,
-            transport,
-            protocol,
-            sslcontext,
-            server_hostname="example.com",
-            ssl_handshake_timeout=1.0,
-            ssl_shutdown_timeout=2.0,
-        )
-
-    assert result is loop.start_tls.return_value
-    expected_kwargs: dict[str, Any] = {
-        "server_hostname": "example.com",
-        "ssl_handshake_timeout": 1.0,
-    }
-    expected_kwargs["ssl_shutdown_timeout"] = 2.0
-    loop.start_tls.assert_awaited_once_with(
-        transport,
-        protocol,
-        sslcontext,
-        **expected_kwargs,
-    )
