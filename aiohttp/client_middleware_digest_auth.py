@@ -10,6 +10,7 @@ variants, as well as both 'auth' and 'auth-int' quality of protection (qop) opti
 import hashlib
 import os
 import re
+import sys
 import time
 from collections.abc import Callable
 from typing import Final, Literal, TypedDict
@@ -51,7 +52,9 @@ DigestFunctions: dict[str, Callable[[bytes], "hashlib._Hash"]] = {
 
 # Compile the regex pattern once at module level for performance
 _HEADER_PAIRS_PATTERN = re.compile(
-    r'(?:^|\s|,\s*)((?>\w+))(?:\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,]+)))?'
+    r'(?:^|\s|,\s*)(\w+)(?:\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,]+)))?'
+    if sys.version_info < (3, 11)
+    else r'(?:^|\s|,\s*)((?>\w+))(?:\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,]+)))?'
     # +------------|--------|--|--||--|--|----|------|---|---||-----|-> Match valid start/sep
     #              +--------|--|--||--|--|----|------|---|---||-----|-> alphanumeric key (atomic group reduces backtracking)
     #                       +--|--||--|--|----|------|---|---||-----|-> optional value; absent => bare auth-scheme token
@@ -99,13 +102,13 @@ QUOTED_AUTH_FIELDS: Final[frozenset[str]] = frozenset(
 
 
 def escape_quotes(value: str) -> str:
-    """Escape backslashes and double quotes for HTTP quoted-strings."""
-    return value.replace("\\", "\\\\").replace('"', '\\"')
+    """Escape double quotes for HTTP header values."""
+    return value.replace('"', '\\"')
 
 
 def unescape_quotes(value: str) -> str:
-    """Unescape backslashes and double quotes in HTTP quoted-strings."""
-    return value.replace('\\"', '"').replace("\\\\", "\\")
+    """Unescape double quotes in HTTP header values."""
+    return value.replace('\\"', '"')
 
 
 def parse_header_pairs(header: str) -> dict[str, str]:

@@ -141,7 +141,6 @@ fallback
 fallbacks
 filename
 finalizers
-Firefox
 formatter
 formatters
 frontend
@@ -317,7 +316,6 @@ resolvers
 reusage
 reuseconn
 riscv64
-RSV1
 Runit
 runtime
 runtimes
@@ -345,7 +343,6 @@ subclasses
 subdirectory
 submodules
 subpackage
-subprocess
 subprotocol
 subprotocols
 subtype
@@ -362,7 +359,6 @@ TCP
 teardown
 Teardown
 TestClient
-testsuite
 Testsuite
 Tf
 timestamps
@@ -380,7 +376,6 @@ un
 unawaited
 unclosed
 undercounting
-unencrypted
 unescaped
 unhandled
 unicode

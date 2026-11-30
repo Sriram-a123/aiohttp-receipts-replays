@@ -1,8 +1,9 @@
 import asyncio
 import gzip
 import socket
+import sys
 from collections.abc import AsyncIterator, Mapping
-from typing import NoReturn, assert_type
+from typing import NoReturn
 from unittest import mock
 
 import pytest
@@ -11,7 +12,7 @@ from pytest_aiohttp import AiohttpClient
 from yarl import URL
 
 import aiohttp
-from aiohttp import hdrs, web
+from aiohttp import web
 from aiohttp.helpers import HeadersDictProxy
 from aiohttp.test_utils import (
     REUSE_ADDRESS,
@@ -21,6 +22,9 @@ from aiohttp.test_utils import (
     TestServer,
     make_mocked_request,
 )
+
+if sys.version_info >= (3, 11):
+    from typing import assert_type
 
 HAS_IPV6: bool = socket.has_ipv6
 if HAS_IPV6:  # pragma: no branch
@@ -240,7 +244,8 @@ async def test_test_client_props() -> None:
     async with client:
         assert isinstance(client.port, int)
         assert client.server is not None
-        assert_type(client.app, web.Application)
+        if sys.version_info >= (3, 11):
+            assert_type(client.app, web.Application)
         assert client.app is not None
     assert client.port == 0
 
@@ -257,26 +262,10 @@ async def test_test_client_raw_server_props() -> None:
     async with client:
         assert isinstance(client.port, int)
         assert client.server is not None
-        assert_type(client.app, None)
+        if sys.version_info >= (3, 11):
+            assert_type(client.app, None)
         assert client.app is None
     assert client.port == 0
-
-
-async def test_raw_test_server_runner_kwargs() -> None:
-    async def hello(request: web.BaseRequest) -> NoReturn:
-        assert False
-
-    server = RawTestServer(hello)
-    await server.start_server(
-        handle_signals=True, shutdown_timeout=5, keepalive_timeout=1
-    )
-    try:
-        assert server.runner is not None
-        assert server.runner._handle_signals is True
-        assert server.runner._shutdown_timeout == 5
-        assert server.handler._kwargs == {"keepalive_timeout": 1}
-    finally:
-        await server.close()
 
 
 async def test_test_server_context_manager() -> None:
@@ -362,29 +351,6 @@ async def test_retry_persistent_connection_lowercase_method(
     client = await aiohttp_client(app)
     client.session._retry_connection = True
     async with client.request("get", "/") as resp:
-        assert resp.status == 200
-
-    assert num_requests == 2
-
-
-async def test_retry_persistent_connection_query_method(
-    aiohttp_client: AiohttpClient,
-) -> None:
-    """QUERY is safe and idempotent, so it must trigger retry."""
-    num_requests = 0
-
-    async def handler(request: web.Request) -> web.Response:
-        nonlocal num_requests
-        num_requests += 1
-        if num_requests == 1:
-            request.protocol.force_close()
-        return web.Response()
-
-    app = web.Application()
-    app.router.add_route(hdrs.METH_QUERY, "/", handler)
-    client = await aiohttp_client(app)
-    client.session._retry_connection = True
-    async with client.request(hdrs.METH_QUERY, "/") as resp:
         assert resp.status == 200
 
     assert num_requests == 2
