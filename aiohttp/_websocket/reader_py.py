@@ -2,8 +2,8 @@
 
 import asyncio
 import builtins
+import sys
 from collections import deque
-from typing import Final
 
 from ..base_protocol import BaseProtocol
 from ..compression_utils import TooManyMembersError, ZLibDecompressor
@@ -24,7 +24,7 @@ from .models import (
     WSMsgType,
 )
 
-ALLOWED_CLOSE_CODES: Final[set[int]] = {int(i) for i in WSCloseCode}
+ALLOWED_CLOSE_CODES: set[int] = {int(i) for i in WSCloseCode}
 
 # States for the reader, used to parse the WebSocket frame
 # integer values are used so they can be cythonized
@@ -32,6 +32,12 @@ READ_HEADER = 1
 READ_PAYLOAD_LENGTH = 2
 READ_PAYLOAD_MASK = 3
 READ_PAYLOAD = 4
+
+# Largest declared payload length the reader can represent: the compiled
+# reader stores it in a Py_ssize_t, which holds 2**31-1 on the 32-bit builds
+# (the win32 and armv7l wheels) and 2**63-1 everywhere else.
+# TODO: Remove when we drop 32 bit support (and from reader_c.pxd).
+MAX_PAYLOAD_LEN = sys.maxsize
 
 WS_MSG_TYPE_BINARY = WSMsgType.BINARY
 WS_MSG_TYPE_TEXT = WSMsgType.TEXT
@@ -346,7 +352,7 @@ class WebSocketReader:
         if self._tail:
             data, self._tail = self._tail + data, b""
 
-        start_pos: int = 0
+        start_pos = 0
         data_len = len(data)
         data_cstr = data
 
@@ -453,7 +459,16 @@ class WebSocketReader:
                 elif len_flag > 126:
                     if data_len - start_pos < 8:
                         break
-                    self._payload_bytes_to_read = UNPACK_LEN3(data, start_pos)[0]
+                    # The declared length is an unsigned 64-bit integer that
+                    # does not necessarily fit _payload_bytes_to_read.
+                    frame_len = UNPACK_LEN3(data, start_pos)[0]
+                    if frame_len > MAX_PAYLOAD_LEN:
+                        raise WebSocketError(
+                            WSCloseCode.MESSAGE_TOO_BIG,
+                            f"Message size {int(frame_len) + len(self._partial)} "
+                            f"exceeds limit {self._max_msg_size or MAX_PAYLOAD_LEN}",
+                        )
+                    self._payload_bytes_to_read = frame_len
                     start_pos += 8
                 else:
                     self._payload_bytes_to_read = len_flag
@@ -468,7 +483,7 @@ class WebSocketReader:
                 }:
                     # partial_len declared in reader_c.pxd to keep it in C.
                     partial_len = len(self._partial)
-                    # payload_bytes_to_read is a signed 64-bit C value,
+                    # payload_bytes_to_read is a signed Py_ssize_t C value,
                     # use subtraction here to avoid an integer overflow.
                     if self._payload_bytes_to_read >= self._max_msg_size - partial_len:
                         raise WebSocketError(
