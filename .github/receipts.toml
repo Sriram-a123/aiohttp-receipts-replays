@@ -1,0 +1,61 @@
+# Receipts settings for this project (the copy of aiohttp).
+#
+# This is the one file a project adds to use Receipts. It says only what is
+# special about the project; Receipts' own rules (the sealed box, the steps)
+# live in Receipts' code: https://github.com/Sriram-a123/receipts
+#
+# The values below make Receipts' box run aiohttp's tests the way aiohttp's
+# own CI does (its "Test (3.13, Y, ubuntu)" job), which the box checks of
+# 28 Nov 2026 compared test by test.
+
+# The package's own folder. The test map covers functions in this folder;
+# a change elsewhere (tests, docs, settings) is handled by fixed rules.
+package_prefix = "aiohttp/"
+
+# Proposed by `receipts setup` from aiohttp's own files (29 Nov 2026), unchanged.
+# A change to one of these means every test runs: what the box's install reads (the
+# test requirements and every file they include), what pip reads to install aiohttp,
+# pytest's settings, the coverage settings pytest uses, and Receipts' own settings.
+run_everything = [".github/receipts.toml", "pyproject.toml", "pytest.ini", "requirements/base.in",
+  "requirements/runtime-deps.in", "requirements/test-common-base.in", "requirements/test-common.in",
+  "requirements/test.in", "requirements/test.txt", "setup.cfg", "setup.py", ".coveragerc.toml"]
+# A change to one of these means no test runs: no test reads them ("/" at the start:
+# top-level files only). Anything on neither list, outside the package and the tests,
+# means every test runs.
+no_tests_read = ["docs/", "CHANGES/", ".github/", "/*.md", "/*.rst", "/*.txt"]
+
+[box]
+# uv's official image with Python 3.13 (tag python3.13-bookworm-slim on
+# 28 Nov 2026), pinned by digest so it can never change under us.
+image = "ghcr.io/astral-sh/uv@sha256:531f855bda2c73cd6ef67d56b733b357cea384185b3022bd09f05e002cd144ca"
+
+# aiohttp's own test packages, at the exact versions aiohttp pins, then
+# aiohttp itself in editable mode (the same two commands as aiohttp's CI).
+install = [
+  "uv pip install -r requirements/test.in -c requirements/test.txt",
+  "uv pip install -e .",
+]
+
+# The same test filter as aiohttp's CI test job. aiohttp's pytest.ini already
+# records coverage per test (--cov-context=test), which step 1 needs.
+pytest_args = ["-m", "not dev_mode and not autobahn"]
+
+[box.env]
+# Pure-Python mode: aiohttp's C speed-ups are not compiled. One configuration
+# keeps the first version simple (the design's "one target configuration").
+AIOHTTP_NO_EXTENSIONS = "Y"
+
+[notes]
+# aiohttp's own rules for release notes (page 02, step 8.1: learned once when Receipts
+# is set up, and written here for a person to correct). Taken from [tool.towncrier] in
+# pyproject.toml and from CHANGES/README.rst on 28 Nov 2026.
+folder = "CHANGES/"
+filename = "{issue}.{type}.rst"
+types = ["bugfix", "feature", "deprecation", "breaking", "doc", "packaging", "contrib", "misc"]
+# Types meant for contributors rather than users of aiohttp.
+contributor_types = ["doc", "contrib", "misc"]
+# CHANGES/README.rst: "Use the past tense"; written for end users; towncrier adds the
+# issue and pull request references itself, so the text must not contain them.
+tense = "past"
+audience = "users"
+numbers_in_text = false

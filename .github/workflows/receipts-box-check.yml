@@ -1,0 +1,130 @@
+# Receipts setup check: run every aiohttp test once, inside the sealed box.
+#
+# WHAT this does
+#   Installs aiohttp's test dependencies, then runs aiohttp's whole test suite
+#   inside a container that has NO network and NO secrets (the "sealed box").
+#   It saves three files as the run's artifact:
+#     - junit.xml        : pass / fail / skip for every single test
+#     - .coverage        : which lines each test ran (aiohttp's own settings
+#                          already ask for this with --cov-context=test)
+#     - box-digest.txt   : the exact image the box used, so it can be pinned
+#
+# WHY it exists
+#   Every later Receipts step runs tests in this same box. Before trusting the
+#   box, its results must match aiohttp's own checks for the same commit
+#   (1290e69: all of aiohttp's checks passed there). If the box changed the
+#   results, for example because a test needs the internet, we must know now.
+#
+# WHY this particular way
+#   - Two separate container runs: the first installs packages WITH network
+#     (it has to download them), the second runs the tests with
+#     "--network none", so no test and no pull-request code can reach the
+#     internet. aiohttp's own CI also blocks the internet for its tests.
+#   - The packages go into .venv, inside the checked-out folder, so the
+#     second container sees what the first one installed.
+#   - Same settings as aiohttp's own test job: pure-Python mode
+#     (AIOHTTP_NO_EXTENSIONS=Y), Python 3.13, and the same pytest marker
+#     filter "-m 'not dev_mode and not autobahn'".
+#   - Both containers run as the runner's own normal user, not as root, with
+#     the code at the same path as on the runner and HOME set to the runner's
+#     home folder, as in aiohttp's own CI. Why: the second box check (run
+#     46150727347) ran as root and differed from aiohttp's result in 4 tests:
+#     3 tests that lock a file and expect "permission denied" failed, because
+#     root can read any file; and test_static_route_user_home was skipped,
+#     because it only runs when the code sits inside the user's home folder.
+#     Not running as root is also safer for a box that runs other people's code.
+#   - The home folder inside the container is a fresh, empty, writable
+#     in-memory folder (--tmpfs) at the runner's home path, owned by the
+#     runner's user; the checkout is mounted inside it. Why: in the third box
+#     check (run 46151202509) 4 proxy tests errored with "Permission denied:
+#     '/home/runner/.proxy'", because their helper (proxy.py) writes to the
+#     home folder, which was not writable. Mounting the runner's REAL home was
+#     rejected: the box must not see anything of the runner's own files.
+#   - The tools' cache goes to /tmp inside the container (UV_CACHE_DIR).
+#   - No secrets are passed in, the checkout keeps no GitHub token, and the
+#     job can only read the repository.
+#   - The image is pinned by its exact digest, recorded by run 46150727347
+#     (tag python3.13-bookworm-slim on 28 Nov 2026), so it cannot change
+#     under us.
+#
+# EXAMPLE of reading the result
+#   Download the "box-check" artifact, open junit.xml, and compare its totals
+#   with the last line of aiohttp's own "Test (3.13, Y, ...)" job for 1290e69.
+
+name: receipts-box-check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # ghcr.io/astral-sh/uv:python3.13-bookworm-slim, pinned by digest on 28 Nov 2026.
+  BOX_IMAGE: ghcr.io/astral-sh/uv@sha256:531f855bda2c73cd6ef67d56b733b357cea384185b3022bd09f05e002cd144ca
+
+jobs:
+  full-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the code and the llhttp submodule, keeping no GitHub token
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # aiohttp's setup.py refuses to install from a git checkout unless its
+          # vendor/llhttp submodule (a C HTTP parser kept in its own repository)
+          # is present: it stops with "Install submodules when building from git
+          # clone". This happened on the first box check (run 46150303178).
+          # Fetching the submodule is what aiohttp's own message asks for. The
+          # rejected alternatives were a fake vendor/llhttp/README.md (a trick
+          # that hides the check) and AIOHTTP_USE_SYSTEM_DEPS (it then needs a
+          # system libllhttp). The tests still run in pure-Python mode, so the
+          # parser's C code is fetched but not compiled.
+          submodules: true
+
+      - name: Pull the box image and record its exact digest
+        run: |
+          docker pull "$BOX_IMAGE"
+          docker inspect --format '{{index .RepoDigests 0}}' "$BOX_IMAGE" | tee box-digest.txt
+
+      - name: Install the test dependencies (network on, no secrets)
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --tmpfs "$HOME:uid=$(id -u),gid=$(id -g),mode=0755" -v "$PWD:$PWD" -w "$PWD" -e HOME="$HOME" -e UV_CACHE_DIR=/tmp/uv-cache \
+            -e AIOHTTP_NO_EXTENSIONS=Y -e UV_LINK_MODE=copy \
+            "$BOX_IMAGE" bash -c '
+              uv venv .venv &&
+              . .venv/bin/activate &&
+              uv pip install -r requirements/test.in -c requirements/test.txt &&
+              uv pip install -e .'
+
+      - name: Run every test in the box (network off)
+        # The step fails when any test fails, so the run's own result is honest.
+        # The duration is written either way, and the next step saves the files
+        # even after a failure ("if: always()").
+        run: |
+          start=$(date +%s)
+          set +e
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            --tmpfs "$HOME:uid=$(id -u),gid=$(id -g),mode=0755" -v "$PWD:$PWD" -w "$PWD" -e HOME="$HOME" \
+            -e AIOHTTP_NO_EXTENSIONS=Y \
+            "$BOX_IMAGE" bash -c '
+              . .venv/bin/activate &&
+              pytest --junitxml=junit.xml -m "not dev_mode and not autobahn"'
+          status=$?
+          echo "seconds=$(( $(date +%s) - start ))" | tee duration.txt
+          exit $status
+
+      - name: Save the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: box-check
+          path: |
+            junit.xml
+            .coverage
+            box-digest.txt
+            duration.txt
+          include-hidden-files: true
+          if-no-files-found: warn

@@ -1,0 +1,69 @@
+# The proof's 200 planted bugs (page 02, "How it will be proven"): does the test map tie every bug
+# to a test that catches it? Started by hand; no AI, no secret, nothing posted.
+#
+# WHAT this does: a full run of every test with per-test recording on the main code (the same box
+# as the recorder), the test map from it, then proof/planted_200.py from Receipts' own repository
+# at the pinned commit: 200 seeded bugs on executed lines, each checked against step 3's choice and
+# run against every test that ran its line. The result is kept as the artifact "planted-200".
+
+name: receipts-proof-planted
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RECEIPTS_SOURCE: git+https://github.com/Sriram-a123/receipts@b13422b062633f04e4199b09f748fb9ffdf4573b
+  RECEIPTS_COMMIT: b13422b062633f04e4199b09f748fb9ffdf4573b # the same commit as RECEIPTS_SOURCE
+
+jobs:
+  planted:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360 # GitHub's own maximum for one job: 200 bugs took longer than 111 minutes
+    steps:
+      - name: Check out the main code and the llhttp submodule, keeping no token
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Check out Receipts' own repository at the pinned commit (for its proof scripts)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Sriram-a123/receipts
+          ref: ${{ env.RECEIPTS_COMMIT }}
+          path: .receipts-src
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+
+      - name: Install Receipts at the pinned commit (with cosmic-ray)
+        run: uv tool install "receipts[measure] @ $RECEIPTS_SOURCE"
+
+      - name: Install the test packages in the box, then run every test with per-test recording
+        run: |
+          receipts box install
+          set +e
+          receipts box pytest -- --junitxml=junit.xml
+          echo "full run exit code: $?"
+
+      - name: The test map of this run
+        run: receipts record --coverage .coverage --junit junit.xml --root . --commit "$GITHUB_SHA" --out record
+
+      - name: Plant the 200 bugs and check the map against each
+        run: |
+          uv tool run --from "receipts[measure] @ $RECEIPTS_SOURCE" python .receipts-src/proof/planted_200.py \
+            --root . --record record --coverage .coverage --junit junit.xml --out planted-200.json --go
+
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: planted-200
+          path: planted-200.json
+          if-no-files-found: warn
